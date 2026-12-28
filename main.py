@@ -19,7 +19,10 @@ from mutagen import File as MutagenFile
 from wordpress_api import publish_wordpress_post, upload_preview_to_wordpress, upload_cover_to_wordpress, upload_cover_details_to_wordpress
 from cloudflare_cover import generate_song_cover
 from media_transcription import transcribe_media, send_transcription_files
-from instagram_auto_pipeline import handle_instagram_auto_link, retry_queued_instagram_jobs
+from instagram_auto_pipeline import (
+    handle_instagram_auto_link, handle_instagram_metadata_reply,
+    retry_queued_instagram_jobs,
+)
 
 from telegram import (
     Update,
@@ -1663,6 +1666,15 @@ def main():
             cancel_audio_button,
             pattern="^cancel_audio$"
         )
+    )
+
+    # Capture an admin's artist/song reply before generic text handlers.
+    app.add_handler(
+        MessageHandler(
+            filters.TEXT & ~filters.COMMAND,
+            handle_instagram_metadata_reply
+        ),
+        group=-1,
     )
 
     # Route Instagram URLs directly to the automatic publishing pipeline.
