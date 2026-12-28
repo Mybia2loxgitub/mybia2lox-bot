@@ -105,10 +105,37 @@ def _get_or_create_term(url, auth, taxonomy, name):
         )
         if r.status_code in (200, 201):
             return int(r.json().get("id") or 0)
+
+        # WordPress may report term_exists when the term was created by
+        # another request or when the search endpoint did not return it.
         try:
-            return int(r.json().get("data", {}).get("term_id") or 0)
-        except Exception:
-            return 0
+            payload = r.json()
+            existing_id = int(
+                payload.get("data", {}).get("term_id")
+                or payload.get("data", {}).get("resource_id")
+                or 0
+            )
+            if existing_id:
+                return existing_id
+        except (ValueError, TypeError, AttributeError):
+            pass
+
+        # Re-query once after creation/conflict so artist categories are not
+        # silently omitted from the published post.
+        retry = requests.get(
+            endpoint, auth=auth,
+            params={"search": name, "per_page": 100, "_fields": "id,name"},
+            timeout=(10, 30),
+        )
+        if retry.status_code == 200:
+            exact = next(
+                (x for x in retry.json()
+                 if str(x.get("name", "")).casefold() == name.casefold()),
+                None,
+            )
+            if exact:
+                return int(exact.get("id") or 0)
+        return 0
     except Exception:
         return 0
 
