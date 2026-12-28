@@ -17,6 +17,7 @@ import re
 import shutil
 import sqlite3
 import subprocess
+import sys
 import time
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -113,10 +114,37 @@ def _whisper_medium_transcribe(audio_path: Path) -> str:
 
 
 def _yt_dlp_base() -> list[str]:
+    """Find yt-dlp as a Termux executable or fall back to the installed Python module."""
     exe = shutil.which("yt-dlp")
-    if not exe:
-        raise RuntimeError("yt-dlp نصب نیست؛ در Termux دستور pkg install yt-dlp ffmpeg را اجرا کن.")
-    args = [exe, "--no-warnings", "--no-playlist", "--no-progress", "--socket-timeout", "80", "--retries", "3", "--fragment-retries", "3", "--extractor-retries", "2", "--sleep-requests", "2", "--sleep-interval", "5", "--max-sleep-interval", "10"]
+    if exe:
+        command = [exe]
+    else:
+        try:
+            import importlib.util
+            available = importlib.util.find_spec("yt_dlp") is not None
+        except (ImportError, ValueError):
+            available = False
+        if not available:
+            raise RuntimeError(
+                "ابزار yt-dlp نصب نیست. در Termux اجرا کن: "
+                "python -m pip install -U yt-dlp"
+            )
+        command = [sys.executable, "-m", "yt_dlp"]
+
+    args = command + [
+        "--no-warnings", "--no-playlist", "--no-progress",
+        "--socket-timeout", "90", "--retries", "5",
+        "--fragment-retries", "5", "--extractor-retries", "5",
+        "--sleep-requests", "2", "--sleep-interval", "3",
+        "--max-sleep-interval", "8",
+    ]
+
+    # Optional authenticated access for content the account is allowed to view.
+    # Keep the cookies file local; never commit it to GitHub.
+    cookies_file = os.getenv("INSTAGRAM_COOKIES_FILE", "").strip()
+    if cookies_file and Path(cookies_file).is_file():
+        args.extend(["--cookies", cookies_file])
+
     return args
 
 
@@ -341,10 +369,22 @@ async def handle_instagram_auto_link(update, context) -> None:
     admin_id = os.getenv("ADMIN_USER_ID", "").strip()
     if not msg or not user or not admin_id or str(user.id) != admin_id:
         return
-    match = INSTAGRAM_RE.search(msg.text or msg.caption or "")
+    raw_text = msg.text or msg.caption or ""
+    match = INSTAGRAM_RE.search(raw_text)
+
+    # Telegram text links can hide the actual URL behind display text.
+    if not match:
+        entities = list(getattr(msg, "entities", None) or [])
+        entities += list(getattr(msg, "caption_entities", None) or [])
+        for entity in entities:
+            if getattr(entity, "type", None) == "text_link":
+                hidden_url = getattr(entity, "url", None) or ""
+                match = INSTAGRAM_RE.search(hidden_url)
+                if match:
+                    break
     if not match:
         return
-    url = match.group(0).rstrip(".,!?)]")
+    url = match.group(0).rstrip(".,!?؛،)]}»")
     try:
         shortcode = _shortcode(url)
     except ValueError as exc:
