@@ -1561,14 +1561,24 @@ def main():
         pool_timeout=90,
     )
 
-    app = (
+    # JobQueue is an optional PTB extra. Build the bot even when APScheduler
+    # is missing, then use the asyncio retry loop below as a safe fallback.
+    app_builder = (
         Application.builder()
         .token(BOT_TOKEN)
         .request(telegram_request)
         .get_updates_request(telegram_updates_request)
-        .job_queue(JobQueue())
-        .build()
     )
+    try:
+        job_queue = JobQueue()
+        app_builder = app_builder.job_queue(job_queue)
+    except Exception as exc:
+        log.warning(
+            "PTB JobQueue unavailable; using asyncio retry fallback: %s",
+            exc,
+        )
+
+    app = app_builder.build()
 
     if app.job_queue is not None:
         app.job_queue.run_repeating(
