@@ -6,6 +6,8 @@ import json
 import uuid
 import asyncio
 import logging
+import signal
+import time
 import urllib.parse
 import urllib.request
 from types import SimpleNamespace
@@ -67,6 +69,67 @@ def acquire_instance_lock():
     handle.flush()
     _INSTANCE_LOCK_HANDLE = handle
     print(f"BOT_INSTANCE_LOCK: acquired by PID {os.getpid()}", flush=True)
+
+
+def stop_stale_local_instances(grace_seconds=5):
+    """Stop older bot processes from this exact checkout after owning the lock.
+
+    The flock prevents new copies from entering; this cleanup removes copies
+    started before the lock was introduced. It never targets other projects.
+    """
+    current_pid = os.getpid()
+    expected_cwd = str(BASE_DIR.resolve())
+    stale_pids = []
+
+    for proc_dir in Path("/proc").iterdir():
+        if not proc_dir.name.isdigit():
+            continue
+        pid = int(proc_dir.name)
+        if pid == current_pid:
+            continue
+        try:
+            raw = (proc_dir / "cmdline").read_bytes()
+            argv = [part.decode("utf-8", "replace") for part in raw.split(b"\\0") if part]
+            cwd = str((proc_dir / "cwd").resolve())
+            if cwd != expected_cwd or len(argv) < 2:
+                continue
+            executable = Path(argv[0]).name.lower()
+            is_python = executable.startswith("python")
+            script_args = [arg for arg in argv[1:] if not arg.startswith("-")]
+            is_this_script = any(
+                (Path(arg).name == "main.py" and
+                 (not os.path.isabs(arg) or str(Path(arg).resolve()) == str(BASE_DIR / "main.py")))
+                for arg in script_args
+            )
+            if is_python and is_this_script:
+                stale_pids.append(pid)
+        except (FileNotFoundError, ProcessLookupError, PermissionError, OSError):
+            continue
+
+    for pid in stale_pids:
+        try:
+            os.kill(pid, signal.SIGTERM)
+            print(f"BOT_STALE_INSTANCE: stopping PID {pid}", flush=True)
+        except ProcessLookupError:
+            pass
+        except PermissionError:
+            log.warning("Cannot stop stale local bot process PID %s", pid)
+
+    deadline = time.monotonic() + max(1, grace_seconds)
+    remaining = set(stale_pids)
+    while remaining and time.monotonic() < deadline:
+        remaining = {pid for pid in remaining if Path(f"/proc/{pid}").exists()}
+        if remaining:
+            time.sleep(0.2)
+
+    for pid in sorted(remaining):
+        try:
+            os.kill(pid, signal.SIGKILL)
+            print(f"BOT_STALE_INSTANCE: force-stopped PID {pid}", flush=True)
+        except (ProcessLookupError, PermissionError):
+            pass
+
+    print(f"BOT_STALE_INSTANCE: cleanup complete; found {len(stale_pids)} old local process(es)", flush=True)
 
 load_dotenv(
     dotenv_path=BASE_DIR / ".env",
@@ -1465,6 +1528,7 @@ async def error_handler(
 
 def main():
     acquire_instance_lock()
+    stop_stale_local_instances()
 
     if not BOT_TOKEN:
         raise SystemExit(
