@@ -406,6 +406,8 @@ async def handle_instagram_auto_link(update, context) -> None:
     if not match:
         return
     url = match.group(0).rstrip(".,!?؛،)]}»")
+    if url.lower().startswith("http://"):
+        url = "https://" + url[7:]
     try:
         shortcode = _shortcode(url)
     except ValueError as exc:
