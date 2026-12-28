@@ -86,51 +86,69 @@ def _groq_fallback_transcribe(audio_path: Path, local_error: str) -> str:
 
 
 def _whisper_medium_transcribe(audio_path: Path) -> str:
-    """Transcribe Persian lyrics locally; fall back to the configured Groq ASR."""
+    """Prefer fast cloud ASR when configured; keep local Medium as a fallback."""
+    if not audio_path.is_file():
+        raise RuntimeError(f"فایل صوتی پیدا نشد: {audio_path}")
+
+    groq_cache = audio_path.parent / "lyrics_groq.txt"
+    if groq_cache.is_file() and groq_cache.stat().st_size:
+        lyrics = groq_cache.read_text(encoding="utf-8", errors="replace").strip()
+        if lyrics:
+            (audio_path.parent / "lyrics.txt").write_text(lyrics + "\n", encoding="utf-8")
+            return lyrics
+
+    # Groq is tried first by default to avoid waiting for the slow CPU-only
+    # Whisper Medium model on Android/Termux. Set INSTAGRAM_ASR_PROVIDER=local
+    # to explicitly prefer local processing.
+    provider = os.getenv("INSTAGRAM_ASR_PROVIDER", "groq").strip().lower()
+    groq_error = ""
+    if provider != "local" and os.getenv("GROQ_API_KEY", "").strip():
+        try:
+            from media_transcription import groq_transcribe_audio
+            lyrics = groq_transcribe_audio(
+                audio_path,
+                prompt="ترانه فارسی محاوره‌ای؛ کلمات را دقیقاً همان‌طور که شنیده می‌شوند بنویس. چیزی حدس نزن.",
+            ).strip()
+            if not lyrics:
+                raise RuntimeError("Groq متن قابل‌استفاده‌ای برنگرداند.")
+            groq_cache.write_text(lyrics + "\n", encoding="utf-8")
+            (audio_path.parent / "lyrics.txt").write_text(lyrics + "\n", encoding="utf-8")
+            return lyrics
+        except Exception as exc:
+            groq_error = str(exc)
+            LOG.warning("Groq ASR failed; falling back to local Whisper: %s", exc)
+
     cached = audio_path.parent / "lyrics_whisper_medium.txt"
     if cached.is_file() and cached.stat().st_size:
         lyrics = cached.read_text(encoding="utf-8", errors="replace").strip()
         if lyrics:
             (audio_path.parent / "lyrics.txt").write_text(lyrics + "\n", encoding="utf-8")
             return lyrics
+
     whisper = Path.home() / "whisper.cpp" / "build" / "bin" / "whisper-cli"
     model = Path.home() / "whisper.cpp" / "models" / "ggml-medium.bin"
-
-    if not audio_path.is_file():
-        raise RuntimeError(f"فایل صوتی پیدا نشد: {audio_path}")
-    if not whisper.is_file():
-        return _groq_fallback_transcribe(audio_path, f"موتور Whisper پیدا نشد: {whisper}")
-    if not model.is_file():
-        return _groq_fallback_transcribe(audio_path, f"مدل Whisper Medium پیدا نشد: {model}")
+    if not whisper.is_file() or not model.is_file():
+        reason = f"موتور/مدل محلی Whisper پیدا نشد: {whisper} / {model}"
+        if groq_error:
+            reason += f"؛ خطای Groq: {groq_error}"
+        return _groq_fallback_transcribe(audio_path, reason)
 
     output_prefix = audio_path.parent / "lyrics_whisper_medium"
     output_txt = Path(str(output_prefix) + ".txt")
-
     try:
         _run(
-            str(whisper),
-            "--no-gpu",
-            "-m", str(model),
-            "-f", str(audio_path),
-            "-l", "fa",
-            "-t", "4",
-            "--prompt",
+            str(whisper), "--no-gpu", "-m", str(model), "-f", str(audio_path),
+            "-l", "fa", "-t", "4", "--prompt",
             "ترانه فارسی محاوره‌ای؛ کلمات را دقیقاً همان‌طور که شنیده می‌شوند بنویس. چیزی حدس نزن.",
-            "-otxt",
-            "-of", str(output_prefix),
-            "-np",
-            timeout=900,
+            "-otxt", "-of", str(output_prefix), "-np", timeout=900,
         )
     except Exception as exc:
         return _groq_fallback_transcribe(audio_path, str(exc))
-
     if not output_txt.is_file():
         return _groq_fallback_transcribe(audio_path, "فایل متن خروجی Whisper ساخته نشد.")
-
     lyrics = output_txt.read_text(encoding="utf-8", errors="replace").strip()
     if not lyrics:
         return _groq_fallback_transcribe(audio_path, "Whisper متن قابل‌استفاده‌ای استخراج نکرد.")
-
     (audio_path.parent / "lyrics.txt").write_text(lyrics + "\n", encoding="utf-8")
     return lyrics
 
