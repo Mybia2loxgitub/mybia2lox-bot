@@ -196,7 +196,10 @@ def publish_wordpress_post(
         )
         preview_html = (
             '<h3>🎧 پیش‌نمایش آهنگ</h3>'
-            '<p>۳۰ ثانیه اول آهنگ:</p>'
+            '<p style="display:inline-block;margin:4px 0 12px;padding:7px 13px;'
+            'border-radius:9px;background:#e8f3ff;color:#123b63;'
+            'border:1px solid #b8d7f2;font-weight:bold">'
+            '۳۰ ثانیه اول آهنگ:</p>'
             f'<div dir="ltr">[sonaar_audioplayer feed="{safe_preview}" '
             f'feed_title="{player_title}" '
             'player_layout="skin_float_tracklist" show_playlist="false"]</div>'
@@ -247,9 +250,12 @@ def publish_wordpress_post(
         lyrics_html = (
             '<h3 style="margin:22px 0 12px">متن کامل آهنگ</h3>'
             f'<div dir="rtl" style="{bg}background-size:cover;'
-            'background-position:center;border-radius:16px;padding:22px 18px;'
-            'color:#fff;text-align:right;font-family:tahoma;line-height:2.2;'
-            'white-space:pre-wrap">'
+            'background-position:center;border:1px solid rgba(255,255,255,.32);'
+            'border-radius:16px;padding:26px 20px;'
+            'background-color:#101827;color:#fff;text-align:right;'
+            'font-family:tahoma;font-size:17px;font-weight:500;line-height:2.35;'
+            'text-shadow:0 1px 3px rgba(0,0,0,.95);'
+            'box-shadow:0 8px 24px rgba(0,0,0,.22);white-space:pre-wrap">'
             + html.escape(lyrics).replace("\n", "<br>")
             + '</div>'
         )
