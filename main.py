@@ -1529,11 +1529,12 @@ def main():
         )
     )
 
-    # Route normal text and captions through the Instagram link detector.
-    # The handler safely returns when a message contains no supported Instagram URL.
+    # Route only messages whose visible text or caption contains an Instagram URL.
+    # Keep ordinary text messages available to the later manual-title handler.
     app.add_handler(
         MessageHandler(
-            (filters.TEXT | filters.CAPTION) & ~filters.COMMAND,
+            (filters.TEXT & ~filters.COMMAND & filters.Regex(INSTAGRAM_LINK_PATTERN))
+            | (filters.CAPTION & filters.CaptionRegex(INSTAGRAM_LINK_PATTERN)),
             handle_instagram_auto_link
         )
     )
