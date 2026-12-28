@@ -41,3 +41,34 @@ data/
 *_before_*.py
 main_backup*.py
 media_transcription_backup*.py
+
+# Secrets and credentials
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+secrets/
+credentials/
+
+# Databases
+*.db
+*.sqlite
+*.sqlite3
+
+# Logs and temporary files
+*.log
+*.tmp
+__pycache__/
+*.pyc
+
+# Backups
+backup/
+backups/
+*.bak
+*.zip
+
+# Local generated media
+downloads/
+uploads/
+cache/
