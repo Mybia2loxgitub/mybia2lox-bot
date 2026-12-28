@@ -39,11 +39,13 @@ def _db():
     conn = sqlite3.connect(DB_PATH, timeout=30)
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA busy_timeout=30000")
-    conn.execute("CREATE TABLE IF NOT EXISTS jobs (shortcode TEXT PRIMARY KEY, url TEXT NOT NULL, status TEXT NOT NULL, detail TEXT DEFAULT '', attempts INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)")
-    # Migrate databases created by pipeline 1.0 without losing existing jobs.
+    conn.execute("CREATE TABLE IF NOT EXISTS jobs (shortcode TEXT PRIMARY KEY, url TEXT NOT NULL, status TEXT NOT NULL, detail TEXT DEFAULT '', attempts INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, next_retry_at INTEGER NOT NULL DEFAULT 0)")
+    # Safe in-place migrations; existing queued/published jobs are preserved.
     cols = {r[1] for r in conn.execute("PRAGMA table_info(jobs)")}
     if "attempts" not in cols:
         conn.execute("ALTER TABLE jobs ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0")
+    if "next_retry_at" not in cols:
+        conn.execute("ALTER TABLE jobs ADD COLUMN next_retry_at INTEGER NOT NULL DEFAULT 0")
     return conn
 
 
@@ -227,8 +229,8 @@ def _yt_dlp_base() -> list[str]:
 
     args = command + [
         "--no-warnings", "--no-playlist", "--no-progress",
-        "--socket-timeout", "90", "--retries", "10",
-        "--fragment-retries", "10", "--extractor-retries", "10",
+        "--socket-timeout", "90", "--retries", "2",
+        "--fragment-retries", "2", "--extractor-retries", "2",
         "--retry-sleep", "http:exp=1:20:2",
         "--retry-sleep", "extractor:exp=1:15:2",
         "--sleep-requests", "2", "--sleep-interval", "3",
@@ -242,6 +244,21 @@ def _yt_dlp_base() -> list[str]:
         args.extend(["--cookies", cookies_file])
 
     return args
+
+
+class InstagramRateLimitError(RuntimeError):
+    """Instagram HTTP 429; defer the persistent job instead of hammering the endpoint."""
+
+    def __init__(self, retry_after: int, detail: str):
+        self.retry_after = max(60, min(int(retry_after or 900), 21600))
+        super().__init__(detail)
+
+
+def _retry_after_from_error(detail: str) -> int:
+    match = re.search(r"(?im)retry[-_ ]after\\s*[:=]\\s*(\\d+)", detail or "")
+    if match:
+        return max(60, min(int(match.group(1)), 21600))
+    return 900
 
 
 def _run_ytdlp(base: list[str], arguments: list[str], timeout: int) -> str:
@@ -271,6 +288,13 @@ def _run_ytdlp(base: list[str], arguments: list[str], timeout: int) -> str:
         except Exception as exc:
             last_error = exc
             detail = str(exc).lower()
+            if "http error 429" in detail or "too many requests" in detail:
+                retry_after = _retry_after_from_error(str(exc))
+                LOG.warning(
+                    "Instagram rate limit (HTTP 429); deferring persistent job for %ss: %s",
+                    retry_after, str(exc)[-500:],
+                )
+                raise InstagramRateLimitError(retry_after, str(exc)) from exc
             if not any(marker in detail for marker in transient_markers):
                 raise
             if attempt < len(retry_waits):
@@ -384,13 +408,29 @@ def _acrcloud_identify(audio_path: Path) -> tuple[str, str]:
         sample_path.unlink(missing_ok=True)
 
 
-def _status(shortcode: str, url: str, status: str, detail: str = "") -> None:
+def _status(
+    shortcode: str, url: str, status: str, detail: str = "",
+    retry_after_seconds: int = 0,
+) -> None:
     now = int(time.time())
     with _db() as conn:
+        row = conn.execute(
+            "SELECT attempts FROM jobs WHERE shortcode=?", (shortcode,)
+        ).fetchone()
+        attempts = int(row[0] or 0) if row else 0
+        next_retry_at = 0
+        if status == "queued" and retry_after_seconds:
+            # 15m, 30m, 1h, 2h, 4h, then cap at 6h for repeated 429s.
+            exponential = min(900 * (2 ** min(max(attempts, 0), 4)), 21600)
+            next_retry_at = now + max(int(retry_after_seconds), exponential)
         conn.execute(
-            "INSERT INTO jobs(shortcode,url,status,detail,attempts,created_at,updated_at) VALUES(?,?,?,?,1,?,?) "
-            "ON CONFLICT(shortcode) DO UPDATE SET url=excluded.url,status=excluded.status,detail=excluded.detail,attempts=jobs.attempts+CASE WHEN excluded.status='processing' THEN 1 ELSE 0 END,updated_at=excluded.updated_at",
-            (shortcode, url, status, detail[:1500], now, now),
+            "INSERT INTO jobs(shortcode,url,status,detail,attempts,created_at,updated_at,next_retry_at) "
+            "VALUES(?,?,?,?,1,?,?,?) "
+            "ON CONFLICT(shortcode) DO UPDATE SET "
+            "url=excluded.url,status=excluded.status,detail=excluded.detail,"
+            "attempts=jobs.attempts+CASE WHEN excluded.status='processing' THEN 1 ELSE 0 END,"
+            "updated_at=excluded.updated_at,next_retry_at=excluded.next_retry_at",
+            (shortcode, url, status, detail[:1500], now, now, next_retry_at),
         )
 
 
@@ -462,22 +502,27 @@ async def retry_queued_instagram_jobs(context) -> None:
                 (now, now - 7200),
             )
             rows = conn.execute(
-                "SELECT shortcode, url, attempts, updated_at FROM jobs "
-                "WHERE status='queued' ORDER BY updated_at ASC LIMIT 20"
+                "SELECT shortcode, url, attempts, updated_at, next_retry_at FROM jobs "
+                "WHERE status='queued' ORDER BY "
+                "CASE WHEN next_retry_at > 0 THEN next_retry_at ELSE updated_at END ASC LIMIT 20"
             ).fetchall()
 
         processed = 0
-        for shortcode, url, attempts, updated_at in rows:
-            # 1, 2, 4, 8... minutes; capped at 60 minutes.
-            delay = min(60 * (2 ** min(max(int(attempts or 1) - 2, 0), 6)), 3600)
-            if now < int(updated_at or 0) + delay:
+        for shortcode, url, attempts, updated_at, next_retry_at in rows:
+            # Honor explicit 429 cooldown first; otherwise retain normal queue backoff.
+            if int(next_retry_at or 0) > now:
                 continue
+            if not next_retry_at:
+                delay = min(60 * (2 ** min(max(int(attempts or 1) - 2, 0), 6)), 3600)
+                if now < int(updated_at or 0) + delay:
+                    continue
 
             with _db() as conn:
                 cur = conn.execute(
                     "UPDATE jobs SET status='retrying', updated_at=? "
-                    "WHERE shortcode=? AND status='queued' AND updated_at=?",
-                    (now, shortcode, updated_at),
+                    "WHERE shortcode=? AND status='queued' AND updated_at=? "
+                    "AND (next_retry_at=0 OR next_retry_at<=?)",
+                    (now, shortcode, updated_at, now),
                 )
                 if cur.rowcount != 1:
                     continue
@@ -686,8 +731,22 @@ async def handle_instagram_auto_link(update, context) -> None:
         )
     except Exception as exc:
         LOG.exception("Instagram pipeline failed for %s", shortcode)
-        _status(shortcode, url, "queued", str(exc))
-        await status_msg.edit_text("⚠️ این لینک در صف قابل‌تلاش مجدد ثبت شد؛ پردازش لینک‌های دیگر متوقف نمی‌شود.\n\n" + str(exc)[:800])
+        retry_after = exc.retry_after if isinstance(exc, InstagramRateLimitError) else 0
+        _status(shortcode, url, "queued", str(exc), retry_after_seconds=retry_after)
+        if isinstance(exc, InstagramRateLimitError):
+            wait_minutes = max(1, retry_after // 60)
+            user_notice = (
+                "⚠️ اینستاگرام محدودیت موقت ۴۲۹ اعمال کرده است.\n"
+                f"لینک محفوظ است و بدون تلاش‌های فشرده، حداقل پس از حدود {wait_minutes} دقیقه دوباره بررسی می‌شود.\n"
+                "پردازش لینک‌های دیگر متوقف نمی‌شود.\n\n"
+                + str(exc)[:500]
+            )
+        else:
+            user_notice = (
+                "⚠️ این لینک در صف قابل‌تلاش مجدد ثبت شد؛ پردازش لینک‌های دیگر متوقف نمی‌شود.\n\n"
+                + str(exc)[:800]
+            )
+        await status_msg.edit_text(user_notice)
     finally:
         # Keep downloaded media, lyrics and upload caches for recovery.
         pass
