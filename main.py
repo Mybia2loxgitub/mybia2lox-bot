@@ -89,7 +89,7 @@ def stop_stale_local_instances(grace_seconds=5):
             continue
         try:
             raw = (proc_dir / "cmdline").read_bytes()
-            argv = [part.decode("utf-8", "replace") for part in raw.split(b"\\0") if part]
+            argv = [part.decode("utf-8", "replace") for part in raw.split(b"\0") if part]
             cwd = str((proc_dir / "cwd").resolve())
             if cwd != expected_cwd or len(argv) < 2:
                 continue
