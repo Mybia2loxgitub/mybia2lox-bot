@@ -721,8 +721,8 @@ async def handle_instagram_metadata_reply(update, context) -> None:
     raw = (msg.text or "").strip()
     # Accept the new labeled two-line format; keep the old formats compatible.
     artist = song = ""
-    labeled_artist = re.search(r"(?im)^\\s*(?:نام\\s*)?خواننده\\s*[:：-]\\s*(.+?)\\s*$", raw)
-    labeled_song = re.search(r"(?im)^\\s*(?:نام\\s*)?آهنگ\\s*[:：-]\\s*(.+?)\\s*$", raw)
+    labeled_artist = re.search(r"(?im)^\s*(?:نام\s*)?خواننده\s*[:：-]\s*(.+?)\s*$", raw)
+    labeled_song = re.search(r"(?im)^\s*(?:نام\s*)?آهنگ\s*[:：-]\s*(.+?)\s*$", raw)
     if labeled_artist and labeled_song:
         artist, song = labeled_artist.group(1).strip(), labeled_song.group(1).strip()
     elif "|" in raw:
