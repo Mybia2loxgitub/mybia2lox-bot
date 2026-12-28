@@ -382,8 +382,8 @@ def groq_transcribe_audio(audio_path, prompt="ترانه فارسی محاوره
     response = None
     last_error = None
 
-    # Retry temporary network/TLS failures without changing the ASR model.
-    for attempt in range(3):
+    # Keep retries bounded so a slow connection does not stall lyric extraction.
+    for attempt in range(2):
         try:
             with audio_path.open("rb") as audio_file:
                 response = requests.post(
@@ -397,15 +397,15 @@ def groq_transcribe_audio(audio_path, prompt="ترانه فارسی محاوره
                         )
                     },
                     data=data,
-                    timeout=(60, 300),
+                    timeout=(20, 120),
                 )
             last_error = None
             break
 
         except requests.exceptions.RequestException as exc:
             last_error = exc
-            if attempt < 2:
-                wait_seconds = 3 * (attempt + 1)
+            if attempt < 1:
+                wait_seconds = 2
                 log.warning(
                     "Groq connection attempt %s/3 failed; retrying in %s seconds: %s",
                     attempt + 1,
@@ -416,7 +416,7 @@ def groq_transcribe_audio(audio_path, prompt="ترانه فارسی محاوره
 
     if last_error is not None:
         raise RuntimeError(
-            f"اتصال به Groq پس از ۳ تلاش ناموفق بود: {last_error}"
+            f"اتصال به Groq پس از ۲ تلاش ناموفق بود: {last_error}"
         ) from last_error
 
 
