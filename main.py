@@ -63,7 +63,7 @@ def acquire_instance_lock():
 
     handle.seek(0)
     handle.truncate()
-    handle.write(f"{os.getpid()}\\n")
+    handle.write(f"{os.getpid()}\n")
     handle.flush()
     _INSTANCE_LOCK_HANDLE = handle
     print(f"BOT_INSTANCE_LOCK: acquired by PID {os.getpid()}", flush=True)
