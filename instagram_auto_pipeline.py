@@ -227,8 +227,10 @@ def _yt_dlp_base() -> list[str]:
 
     args = command + [
         "--no-warnings", "--no-playlist", "--no-progress",
-        "--socket-timeout", "90", "--retries", "5",
-        "--fragment-retries", "5", "--extractor-retries", "5",
+        "--socket-timeout", "90", "--retries", "10",
+        "--fragment-retries", "10", "--extractor-retries", "10",
+        "--retry-sleep", "http:exp=1:20:2",
+        "--retry-sleep", "extractor:exp=1:15:2",
         "--sleep-requests", "2", "--sleep-interval", "3",
         "--max-sleep-interval", "8",
     ]
@@ -241,6 +243,43 @@ def _yt_dlp_base() -> list[str]:
 
     return args
 
+
+def _run_ytdlp(base: list[str], arguments: list[str], timeout: int) -> str:
+    """Retry transient Instagram/TLS failures, switching to IPv4 as a fallback."""
+    transient_markers = (
+        "unexpected_eof", "sslerror", "ssl:", "tls", "timed out",
+        "timeout", "connection reset", "connection aborted",
+        "remote end closed", "temporarily unavailable",
+        "temporary failure", "http error 429", "http error 5",
+        "502 bad gateway", "503 service unavailable", "504 gateway",
+    )
+    last_error = None
+    for attempt in range(3):
+        command = list(base)
+        # Some mobile networks terminate IPv6 TLS sessions unexpectedly.
+        # Keep the normal route first; force IPv4 only on subsequent attempts.
+        if attempt > 0:
+            command.append("--force-ipv4")
+        try:
+            return _run(*(command + arguments), timeout=timeout)
+        except Exception as exc:
+            last_error = exc
+            detail = str(exc).lower()
+            if not any(marker in detail for marker in transient_markers):
+                raise
+            if attempt < 2:
+                wait_seconds = (4, 12)[attempt]
+                LOG.warning(
+                    "Temporary yt-dlp network/TLS failure; retry %s/3 in %ss%s: %s",
+                    attempt + 2, wait_seconds,
+                    " (IPv4 fallback)" if attempt == 0 else "",
+                    str(exc)[-500:],
+                )
+                time.sleep(wait_seconds)
+    raise RuntimeError(
+        "دریافت اینستاگرام پس از ۳ تلاش شبکه‌ای ناموفق ماند؛ لینک در صف تلاش مجدد باقی می‌ماند. "
+        + str(last_error)[-1000:]
+    ) from last_error
 
 
 def _approved_metadata(metadata: dict) -> bool:
@@ -265,13 +304,13 @@ def _download(url: str, folder: Path) -> tuple[Path, dict]:
             metadata = {}
     base = _yt_dlp_base()
     if not metadata:
-        metadata = json.loads(_run(*(base + ["--dump-single-json", url]), timeout=180))
+        metadata = json.loads(_run_ytdlp(base, ["--dump-single-json", url], timeout=240))
         metadata_file.write_text(json.dumps(metadata, ensure_ascii=False), encoding="utf-8")
     existing = [f for f in folder.glob("source.*") if f.is_file() and f.stat().st_size > 20000]
     if existing:
         return max(existing, key=lambda f: f.stat().st_size), metadata
     template = str(folder / "source.%(ext)s")
-    _run(*(base + ["--format", "best[ext=mp4]/best", "--output", template, url]), timeout=900)
+    _run_ytdlp(base, ["--format", "best[ext=mp4]/best", "--output", template, url], timeout=900)
     candidates = [
         f for f in folder.glob("source.*")
         if f.is_file() and f.stat().st_size > 20_000
@@ -344,7 +383,7 @@ def _status(shortcode: str, url: str, status: str, detail: str = "") -> None:
     with _db() as conn:
         conn.execute(
             "INSERT INTO jobs(shortcode,url,status,detail,attempts,created_at,updated_at) VALUES(?,?,?,?,1,?,?) "
-            "ON CONFLICT(shortcode) DO UPDATE SET url=excluded.url,status=excluded.status,detail=excluded.detail,attempts=jobs.attempts+1,updated_at=excluded.updated_at",
+            "ON CONFLICT(shortcode) DO UPDATE SET url=excluded.url,status=excluded.status,detail=excluded.detail,attempts=jobs.attempts+CASE WHEN excluded.status='processing' THEN 1 ELSE 0 END,updated_at=excluded.updated_at",
             (shortcode, url, status, detail[:1500], now, now),
         )
 
