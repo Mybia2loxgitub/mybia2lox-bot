@@ -250,14 +250,20 @@ def _run_ytdlp(base: list[str], arguments: list[str], timeout: int) -> str:
         "unexpected_eof", "sslerror", "ssl:", "tls", "timed out",
         "timeout", "connection reset", "connection aborted",
         "remote end closed", "temporarily unavailable",
-        "temporary failure", "http error 429", "http error 5",
-        "502 bad gateway", "503 service unavailable", "504 gateway",
+        "temporary failure", "name or service not known",
+        "temporary failure in name resolution", "network is unreachable",
+        "no route to host", "connection refused",
+        "http error 429", "http error 5", "502 bad gateway",
+        "503 service unavailable", "504 gateway",
     )
+    # Five attempts with increasing waits. The persistent SQLite queue remains
+    # the outer recovery layer if the network stays unavailable.
+    retry_waits = (5, 15, 30, 60)
     last_error = None
-    for attempt in range(3):
+    for attempt in range(len(retry_waits) + 1):
         command = list(base)
-        # Some mobile networks terminate IPv6 TLS sessions unexpectedly.
-        # Keep the normal route first; force IPv4 only on subsequent attempts.
+        # Mobile networks sometimes break IPv6 TLS. Retry over IPv4 after
+        # the first failure without changing the user's network configuration.
         if attempt > 0:
             command.append("--force-ipv4")
         try:
@@ -267,17 +273,17 @@ def _run_ytdlp(base: list[str], arguments: list[str], timeout: int) -> str:
             detail = str(exc).lower()
             if not any(marker in detail for marker in transient_markers):
                 raise
-            if attempt < 2:
-                wait_seconds = (4, 12)[attempt]
+            if attempt < len(retry_waits):
+                wait_seconds = retry_waits[attempt]
                 LOG.warning(
-                    "Temporary yt-dlp network/TLS failure; retry %s/3 in %ss%s: %s",
+                    "Temporary yt-dlp network/TLS failure; retry %s/5 in %ss%s: %s",
                     attempt + 2, wait_seconds,
                     " (IPv4 fallback)" if attempt == 0 else "",
                     str(exc)[-500:],
                 )
                 time.sleep(wait_seconds)
     raise RuntimeError(
-        "دریافت اینستاگرام پس از ۳ تلاش شبکه‌ای ناموفق ماند؛ لینک در صف تلاش مجدد باقی می‌ماند. "
+        "دریافت اینستاگرام پس از ۵ تلاش شبکه‌ای ناموفق ماند؛ لینک در صف پایدار باقی می‌ماند و دوباره امتحان می‌شود. "
         + str(last_error)[-1000:]
     ) from last_error
 
