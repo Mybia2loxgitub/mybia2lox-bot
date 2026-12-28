@@ -54,7 +54,7 @@ GROQ_MODEL = os.getenv(
 
 BLOG_URL = os.getenv(
     "BLOG_URL",
-    "https://www.mybia2loox.ir/"
+    "https://www.mybia2lox.ir/"
 ).strip()
 
 AUTO_PUBLISH = (
@@ -1529,9 +1529,11 @@ def main():
         )
     )
 
+    # Route normal text and captions through the Instagram link detector.
+    # The handler safely returns when a message contains no supported Instagram URL.
     app.add_handler(
         MessageHandler(
-            filters.TEXT & ~filters.COMMAND & filters.Regex(INSTAGRAM_LINK_PATTERN),
+            (filters.TEXT | filters.CAPTION) & ~filters.COMMAND,
             handle_instagram_auto_link
         )
     )
