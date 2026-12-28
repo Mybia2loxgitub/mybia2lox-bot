@@ -30,6 +30,7 @@ from telegram.ext import (
     MessageHandler,
     CallbackQueryHandler,
     ContextTypes,
+    JobQueue,
     filters,
 )
 
@@ -1469,6 +1470,7 @@ def main():
         .token(BOT_TOKEN)
         .request(telegram_request)
         .get_updates_request(telegram_updates_request)
+        .job_queue(JobQueue())
         .build()
     )
 
