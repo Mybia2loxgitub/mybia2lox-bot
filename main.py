@@ -1529,13 +1529,14 @@ def main():
         )
     )
 
-    # Route only messages whose visible text or caption contains an Instagram URL.
-    # Keep ordinary text messages available to the later manual-title handler.
+    # Route Instagram URLs directly to the automatic publishing pipeline.
+    # This preserves lyrics extraction, artist/song identification, cover,
+    # 30-second preview and direct WordPress publishing without manual approval.
     app.add_handler(
         MessageHandler(
             (filters.TEXT & ~filters.COMMAND & (filters.Regex(INSTAGRAM_LINK_PATTERN) | filters.Entity("text_link")))
             | (filters.CAPTION & (filters.CaptionRegex(INSTAGRAM_LINK_PATTERN) | filters.CaptionEntity("text_link"))),
-            handle_instagram_url
+            handle_instagram_auto_link
         )
     )
 
