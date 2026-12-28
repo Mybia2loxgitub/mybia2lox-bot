@@ -1533,8 +1533,8 @@ def main():
     # Keep ordinary text messages available to the later manual-title handler.
     app.add_handler(
         MessageHandler(
-            (filters.TEXT & ~filters.COMMAND & filters.Regex(INSTAGRAM_LINK_PATTERN))
-            | (filters.CAPTION & filters.CaptionRegex(INSTAGRAM_LINK_PATTERN)),
+            (filters.TEXT & ~filters.COMMAND & (filters.Regex(INSTAGRAM_LINK_PATTERN) | filters.Entity("text_link")))
+            | (filters.CAPTION & (filters.CaptionRegex(INSTAGRAM_LINK_PATTERN) | filters.CaptionEntity("text_link"))),
             handle_instagram_auto_link
         )
     )
