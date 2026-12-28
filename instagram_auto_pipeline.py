@@ -1,8 +1,9 @@
 # -*- coding: utf-8 -*-
 """MyBia2Lox Instagram -> audio -> WordPress pipeline.
 
-Processes only media that is normally accessible and belongs to an explicitly
-approved account. Failed jobs remain retryable; one job never blocks another.
+Processes Instagram links explicitly submitted by the configured Telegram
+administrator. Failed and interrupted jobs remain retryable; one job never
+blocks another.
 """
 from __future__ import annotations
 
@@ -402,11 +403,18 @@ async def retry_queued_instagram_jobs(context) -> None:
     now = int(time.time())
     try:
         with _db() as conn:
-            # Recover jobs left in retrying after an interrupted process.
+            # Recover jobs left mid-flight after an interrupted process.
+            # Retry claims expire after 30 minutes; a live processing job gets
+            # a longer two-hour lease to avoid duplicate work on slow devices.
             conn.execute(
-                "UPDATE jobs SET status='queued', updated_at=? "
+                "UPDATE jobs SET status='queued', detail='Recovered stale retry claim', updated_at=? "
                 "WHERE status='retrying' AND updated_at < ?",
                 (now, now - 1800),
+            )
+            conn.execute(
+                "UPDATE jobs SET status='queued', detail='Recovered interrupted processing', updated_at=? "
+                "WHERE status='processing' AND updated_at < ?",
+                (now, now - 7200),
             )
             rows = conn.execute(
                 "SELECT shortcode, url, attempts, updated_at FROM jobs "
@@ -616,8 +624,19 @@ async def handle_instagram_auto_link(update, context) -> None:
         )
         if not post_url:
             raise RuntimeError("وردپرس آدرس پست منتشرشده را برنگرداند.")
+        # Persist success before notifying Telegram. A Telegram edit failure
+        # must never turn an already-published WordPress post back into a retry.
         _status(shortcode, url, "published", str(post_url))
-        await status_msg.edit_text(f"✅ پردازش و انتشار انجام شد.\n🎵 {title}\n🌐 {post_url}")
+        try:
+            await status_msg.edit_text(
+                f"✅ پردازش و انتشار انجام شد.\n🎵 {title}\n🌐 {post_url}"
+            )
+        except Exception:
+            LOG.warning(
+                "WordPress post %s was published, but Telegram status update failed",
+                post_url,
+                exc_info=True,
+            )
     except Exception as exc:
         LOG.exception("Instagram pipeline failed for %s", shortcode)
         _status(shortcode, url, "queued", str(exc))
