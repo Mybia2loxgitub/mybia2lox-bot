@@ -1,4 +1,5 @@
 import os
+import fcntl
 import re
 import sys
 import json
@@ -38,6 +39,34 @@ from telegram.ext import (
 # -------------------- مسیرها و تنظیمات --------------------
 
 BASE_DIR = Path(__file__).resolve().parent
+
+# Keep one polling process per bot checkout. flock is released automatically
+# by the OS when the process exits, so stale lock files are harmless.
+_INSTANCE_LOCK_HANDLE = None
+
+
+def acquire_instance_lock():
+    global _INSTANCE_LOCK_HANDLE
+    lock_path = BASE_DIR / ".bot-instance.lock"
+    handle = lock_path.open("a+", encoding="utf-8")
+    try:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        handle.close()
+        print(
+            "BOT_INSTANCE_LOCK: another local instance already owns this bot. "
+            "Exiting without starting Telegram polling.",
+            file=sys.stderr,
+            flush=True,
+        )
+        raise SystemExit(0)
+
+    handle.seek(0)
+    handle.truncate()
+    handle.write(f"{os.getpid()}\\n")
+    handle.flush()
+    _INSTANCE_LOCK_HANDLE = handle
+    print(f"BOT_INSTANCE_LOCK: acquired by PID {os.getpid()}", flush=True)
 
 load_dotenv(
     dotenv_path=BASE_DIR / ".env",
@@ -1435,6 +1464,8 @@ async def error_handler(
 # -------------------- اجرای ربات --------------------
 
 def main():
+    acquire_instance_lock()
+
     if not BOT_TOKEN:
         raise SystemExit(
             "BOT_TOKEN را در فایل .env تنظیم کنید."
