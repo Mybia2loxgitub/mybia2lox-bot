@@ -21,6 +21,7 @@ import sqlite3
 import subprocess
 import sys
 import time
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -255,9 +256,22 @@ class InstagramRateLimitError(RuntimeError):
 
 
 def _retry_after_from_error(detail: str) -> int:
-    match = re.search(r"(?im)retry[-_ ]after\\s*[:=]\\s*(\\d+)", detail or "")
+    # Honor either the numeric or HTTP-date form of the Retry-After header
+    # when yt-dlp includes it in its diagnostic output.
+    match = re.search(r"(?im)retry[-_ ]after\s*[:=]\s*(\d+)", detail or "")
     if match:
         return max(60, min(int(match.group(1)), 21600))
+    date_match = re.search(
+        r"(?im)retry[-_ ]after\s*[:=]\s*([A-Z][a-z]{2},[^\r\n]+)",
+        detail or "",
+    )
+    if date_match:
+        try:
+            retry_at = parsedate_to_datetime(date_match.group(1))
+            return max(60, min(int(retry_at.timestamp() - time.time()), 21600))
+        except Exception:
+            pass
+    # Instagram often omits Retry-After. Start with a 15-minute cooldown.
     return 900
 
 
@@ -421,7 +435,7 @@ def _status(
         next_retry_at = 0
         if status == "queued" and retry_after_seconds:
             # 15m, 30m, 1h, 2h, 4h, then cap at 6h for repeated 429s.
-            exponential = min(900 * (2 ** min(max(attempts, 0), 4)), 21600)
+            exponential = min(900 * (2 ** min(max(attempts - 1, 0), 4)), 21600)
             next_retry_at = now + max(int(retry_after_seconds), exponential)
         conn.execute(
             "INSERT INTO jobs(shortcode,url,status,detail,attempts,created_at,updated_at,next_retry_at) "
