@@ -66,52 +66,73 @@ def _run(*args: str, timeout: int = 900) -> str:
     return p.stdout
 
 
+def _groq_fallback_transcribe(audio_path: Path, local_error: str) -> str:
+    """Use the project's configured Groq speech recognizer if local Whisper is unavailable."""
+    try:
+        from media_transcription import groq_transcribe_audio
+        lyrics = groq_transcribe_audio(
+            audio_path,
+            prompt="ترانه فارسی محاوره‌ای؛ کلمات را دقیقاً همان‌طور که شنیده می‌شوند بنویس. چیزی حدس نزن.",
+        ).strip()
+        if not lyrics:
+            raise RuntimeError("Groq متن قابل‌استفاده‌ای برنگرداند.")
+        (audio_path.parent / "lyrics.txt").write_text(lyrics + "\n", encoding="utf-8")
+        return lyrics
+    except Exception as exc:
+        raise RuntimeError(
+            f"Whisper محلی در دسترس نبود ({local_error}). "
+            f"پردازش جایگزین Groq هم ناموفق شد: {exc}"
+        ) from exc
+
+
 def _whisper_medium_transcribe(audio_path: Path) -> str:
-    """Transcribe Persian lyrics locally with whisper.cpp Medium."""
+    """Transcribe Persian lyrics locally; fall back to the configured Groq ASR."""
     cached = audio_path.parent / "lyrics_whisper_medium.txt"
     if cached.is_file() and cached.stat().st_size:
         lyrics = cached.read_text(encoding="utf-8", errors="replace").strip()
         if lyrics:
-            (audio_path.parent / "lyrics.txt").write_text(lyrics + "\\n", encoding="utf-8")
+            (audio_path.parent / "lyrics.txt").write_text(lyrics + "\n", encoding="utf-8")
             return lyrics
     whisper = Path.home() / "whisper.cpp" / "build" / "bin" / "whisper-cli"
     model = Path.home() / "whisper.cpp" / "models" / "ggml-medium.bin"
 
-    if not whisper.is_file():
-        raise RuntimeError(f"موتور Whisper پیدا نشد: {whisper}")
-    if not model.is_file():
-        raise RuntimeError(f"مدل Whisper Medium پیدا نشد: {model}")
     if not audio_path.is_file():
         raise RuntimeError(f"فایل صوتی پیدا نشد: {audio_path}")
+    if not whisper.is_file():
+        return _groq_fallback_transcribe(audio_path, f"موتور Whisper پیدا نشد: {whisper}")
+    if not model.is_file():
+        return _groq_fallback_transcribe(audio_path, f"مدل Whisper Medium پیدا نشد: {model}")
 
     output_prefix = audio_path.parent / "lyrics_whisper_medium"
     output_txt = Path(str(output_prefix) + ".txt")
 
-    _run(
-        str(whisper),
-        "--no-gpu",
-        "-m", str(model),
-        "-f", str(audio_path),
-        "-l", "fa",
-        "-t", "4",
-        "--prompt",
-        "ترانه فارسی محاوره‌ای؛ کلمات را دقیقاً همان‌طور که شنیده می‌شوند بنویس. چیزی حدس نزن.",
-        "-otxt",
-        "-of", str(output_prefix),
-        "-np",
-        timeout=900,
-    )
+    try:
+        _run(
+            str(whisper),
+            "--no-gpu",
+            "-m", str(model),
+            "-f", str(audio_path),
+            "-l", "fa",
+            "-t", "4",
+            "--prompt",
+            "ترانه فارسی محاوره‌ای؛ کلمات را دقیقاً همان‌طور که شنیده می‌شوند بنویس. چیزی حدس نزن.",
+            "-otxt",
+            "-of", str(output_prefix),
+            "-np",
+            timeout=900,
+        )
+    except Exception as exc:
+        return _groq_fallback_transcribe(audio_path, str(exc))
 
     if not output_txt.is_file():
-        raise RuntimeError("Whisper اجرا شد اما فایل متن خروجی ساخته نشد.")
+        return _groq_fallback_transcribe(audio_path, "فایل متن خروجی Whisper ساخته نشد.")
 
     lyrics = output_txt.read_text(encoding="utf-8", errors="replace").strip()
     if not lyrics:
-        raise RuntimeError("Whisper متن قابل‌استفاده‌ای استخراج نکرد.")
+        return _groq_fallback_transcribe(audio_path, "Whisper متن قابل‌استفاده‌ای استخراج نکرد.")
 
     (audio_path.parent / "lyrics.txt").write_text(lyrics + "\n", encoding="utf-8")
     return lyrics
-
 
 def _yt_dlp_base() -> list[str]:
     """Find yt-dlp as a Termux executable or fall back to the installed Python module."""
