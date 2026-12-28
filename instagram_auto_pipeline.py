@@ -7,6 +7,7 @@ approved account. Failed jobs remain retryable; one job never blocks another.
 from __future__ import annotations
 
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
 import base64
 import hashlib
 import hmac
@@ -85,6 +86,58 @@ def _groq_fallback_transcribe(audio_path: Path, local_error: str) -> str:
         ) from exc
 
 
+def _groq_fast_transcribe(audio_path: Path) -> str:
+    """Fast Groq Turbo ASR; split long audio and transcribe segments concurrently."""
+    from media_transcription import groq_transcribe_audio, merge_overlapping_text
+
+    prompt = "ترانه فارسی محاوره‌ای؛ کلمات را دقیقاً همان‌طور که شنیده می‌شوند بنویس."
+    try:
+        duration_text = _run(
+            "ffprobe", "-v", "error", "-show_entries", "format=duration",
+            "-of", "default=noprint_wrappers=1:nokey=1", str(audio_path), timeout=30
+        )
+        duration = max(0.0, float(duration_text.strip()))
+    except Exception:
+        duration = 0.0
+
+    # Short Reels use one request. Long tracks are split into 90-second pieces
+    # with a 5-second overlap, then sent to Turbo in parallel.
+    if duration <= 100:
+        return groq_transcribe_audio(audio_path, prompt=prompt, model_override="whisper-large-v3-turbo").strip()
+
+    chunk_dir = audio_path.parent / "groq_turbo_chunks"
+    chunk_dir.mkdir(parents=True, exist_ok=True)
+    chunk_paths = []
+    step_seconds = 85
+    for index, start in enumerate(range(0, int(duration), step_seconds), start=1):
+        output = chunk_dir / f"part_{index:03d}.wav"
+        if not output.is_file() or output.stat().st_size < 1000:
+            _run(
+                "ffmpeg", "-y", "-ss", str(start), "-i", str(audio_path),
+                "-t", "90", "-vn", "-ac", "1", "-ar", "16000",
+                "-c:a", "pcm_s16le", str(output), timeout=120
+            )
+        if output.is_file() and output.stat().st_size > 1000:
+            chunk_paths.append(output)
+
+    if not chunk_paths:
+        raise RuntimeError("تقسیم فایل صوتی برای استخراج سریع متن ناموفق بود.")
+
+    def transcribe(path):
+        return groq_transcribe_audio(
+            path, prompt=prompt, model_override="whisper-large-v3-turbo"
+        ).strip()
+
+    workers = min(3, len(chunk_paths))
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        parts = list(pool.map(transcribe, chunk_paths))
+
+    parts = [part for part in parts if part]
+    if not parts:
+        raise RuntimeError("مدل Turbo متنی استخراج نکرد.")
+    return merge_overlapping_text(parts)
+
+
 def _whisper_medium_transcribe(audio_path: Path) -> str:
     """Prefer fast cloud ASR when configured; keep local Medium as a fallback."""
     if not audio_path.is_file():
@@ -104,11 +157,7 @@ def _whisper_medium_transcribe(audio_path: Path) -> str:
     groq_error = ""
     if provider != "local" and os.getenv("GROQ_API_KEY", "").strip():
         try:
-            from media_transcription import groq_transcribe_audio
-            lyrics = groq_transcribe_audio(
-                audio_path,
-                prompt="ترانه فارسی محاوره‌ای؛ کلمات را دقیقاً همان‌طور که شنیده می‌شوند بنویس. چیزی حدس نزن.",
-            ).strip()
+            lyrics = _groq_fast_transcribe(audio_path).strip()
             if not lyrics:
                 raise RuntimeError("Groq متن قابل‌استفاده‌ای برنگرداند.")
             groq_cache.write_text(lyrics + "\n", encoding="utf-8")
