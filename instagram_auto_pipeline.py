@@ -662,26 +662,28 @@ async def handle_instagram_auto_link(update, context) -> None:
 
         if not preview_url:
             raise RuntimeError("آپلود پیش‌نمایش در وردپرس آدرس برنگرداند.")
-        post_url = await asyncio.to_thread(
-            publish_wordpress_post, title, url, category, lyrics,
-            preview_url, cover_url or "", shortcode,
-            cover_media_id=cover_media_id, artist=artist, song_name=song,
+        if not preview_url:
+            raise RuntimeError("آپلود پیش‌نمایش در وردپرس آدرس برنگرداند.")
+
+        # Persist prepared assets and wait for the administrator's final names.
+        pending = {
+            "shortcode": shortcode, "url": url, "lyrics": lyrics,
+            "preview_url": preview_url, "cover_url": cover_url or "",
+            "cover_media_id": cover_media_id, "chat_id": int(user.id),
+            "created_at": int(time.time()),
+        }
+        pending_path = job_dir / "pending_publish.json"
+        pending_path.write_text(
+            json.dumps(pending, ensure_ascii=False), encoding="utf-8"
         )
-        if not post_url:
-            raise RuntimeError("وردپرس آدرس پست منتشرشده را برنگرداند.")
-        # Persist success before notifying Telegram. A Telegram edit failure
-        # must never turn an already-published WordPress post back into a retry.
-        _status(shortcode, url, "published", str(post_url))
-        try:
-            await status_msg.edit_text(
-                f"✅ پردازش و انتشار انجام شد.\n🎵 {title}\n🌐 {post_url}"
-            )
-        except Exception:
-            LOG.warning(
-                "WordPress post %s was published, but Telegram status update failed",
-                post_url,
-                exc_info=True,
-            )
+        _status(shortcode, url, "awaiting_metadata", "منتظر نام خواننده و آهنگ از مدیر")
+        await status_msg.edit_text(
+            "✅ آماده‌سازی پست تمام شد؛ هنوز در سایت منتشر نشده است.\n\n"
+            "لطفاً نام خواننده و نام آهنگ را در یک پیام و با این قالب بفرست:\n"
+            "نام خواننده | نام آهنگ\n\n"
+            "مثال: شاهرخ | هوا دلپذیر شد\n"
+            "پس از دریافت پاسخ، دسته‌بندی خواننده ساخته و پست با همان قالب قبلی منتشر می‌شود."
+        )
     except Exception as exc:
         LOG.exception("Instagram pipeline failed for %s", shortcode)
         _status(shortcode, url, "queued", str(exc))
@@ -689,3 +691,77 @@ async def handle_instagram_auto_link(update, context) -> None:
     finally:
         # Keep downloaded media, lyrics and upload caches for recovery.
         pass
+
+async def handle_instagram_metadata_reply(update, context) -> None:
+    """Accept the admin's final artist/song names and publish the prepared post."""
+    msg, user = update.effective_message, update.effective_user
+    admin_id = os.getenv("ADMIN_USER_ID", "").strip()
+    if not msg or not user or not admin_id or str(user.id) != admin_id:
+        return
+
+    candidates = sorted(
+        WORK_DIR.glob("*/pending_publish.json"),
+        key=lambda p: p.stat().st_mtime,
+        reverse=True,
+    )
+    pending_path = None
+    pending = None
+    for candidate in candidates:
+        try:
+            item = json.loads(candidate.read_text(encoding="utf-8"))
+            if int(item.get("chat_id") or 0) == int(user.id):
+                pending_path, pending = candidate, item
+                break
+        except Exception:
+            LOG.warning("Could not read pending Instagram metadata: %s", candidate)
+
+    if pending_path is None:
+        return
+
+    raw = (msg.text or "").strip()
+    if "|" in raw:
+        artist, song = [part.strip() for part in raw.split("|", 1)]
+    else:
+        parts = [part.strip() for part in raw.splitlines() if part.strip()]
+        artist, song = (parts[0], parts[1]) if len(parts) >= 2 else ("", "")
+
+    from telegram.ext import ApplicationHandlerStop
+    if not artist or not song:
+        await msg.reply_text(
+            "نام هر دو مورد لازم است. لطفاً به این شکل بفرست:\n"
+            "نام خواننده | نام آهنگ"
+        )
+        raise ApplicationHandlerStop
+
+    shortcode = str(pending.get("shortcode") or pending_path.parent.name)
+    source_url = str(pending.get("url") or "")
+    title = f"دانلود آهنگ {song} از {artist}"
+    try:
+        from wordpress_api import publish_wordpress_post
+        post_url = await asyncio.to_thread(
+            publish_wordpress_post,
+            title, source_url, artist, str(pending.get("lyrics") or ""),
+            str(pending.get("preview_url") or ""),
+            str(pending.get("cover_url") or ""),
+            shortcode,
+            cover_media_id=int(pending.get("cover_media_id") or 0),
+            artist=artist, song_name=song,
+        )
+        if not post_url:
+            raise RuntimeError("وردپرس لینک پست منتشرشده را برنگرداند.")
+        _status(shortcode, source_url, "published", str(post_url))
+        pending_path.unlink(missing_ok=True)
+        await msg.reply_text(
+            f"✅ نام‌ها ثبت شد و پست منتشر شد.\n"
+            f"🎤 خواننده: {artist}\n🎵 آهنگ: {song}\n"
+            f"📂 دسته‌بندی خواننده: {artist}\n🌐 {post_url}"
+        )
+    except Exception as exc:
+        LOG.exception("Instagram WordPress publish failed after metadata confirmation")
+        await msg.reply_text(
+            "⚠️ نام‌ها دریافت شد، اما انتشار وردپرس کامل نشد. "
+            "اطلاعات آماده محفوظ است و چیزی حذف نشده.\n\n"
+            + str(exc)[:900]
+        )
+    raise ApplicationHandlerStop
+
