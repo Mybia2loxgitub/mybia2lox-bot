@@ -154,8 +154,12 @@ def _whisper_medium_transcribe(audio_path: Path) -> str:
     # Whisper Medium model on Android/Termux. Set INSTAGRAM_ASR_PROVIDER=local
     # to explicitly prefer local processing.
     provider = os.getenv("INSTAGRAM_ASR_PROVIDER", "groq").strip().lower()
-    groq_error = ""
-    if provider != "local" and os.getenv("GROQ_API_KEY", "").strip():
+    if provider != "local":
+        if not os.getenv("GROQ_API_KEY", "").strip():
+            raise RuntimeError(
+                "برای استخراج سریع متن، GROQ_API_KEY در فایل .env تنظیم نشده است. "
+                "برای جلوگیری از انتظار طولانی، مدل سنگین محلی خودکار اجرا نشد."
+            )
         try:
             lyrics = _groq_fast_transcribe(audio_path).strip()
             if not lyrics:
@@ -164,8 +168,11 @@ def _whisper_medium_transcribe(audio_path: Path) -> str:
             (audio_path.parent / "lyrics.txt").write_text(lyrics + "\n", encoding="utf-8")
             return lyrics
         except Exception as exc:
-            groq_error = str(exc)
-            LOG.warning("Groq ASR failed; falling back to local Whisper: %s", exc)
+            LOG.exception("Fast Groq Turbo ASR failed")
+            raise RuntimeError(
+                "استخراج سریع متن از Groq ناموفق شد؛ برای جلوگیری از تأخیر چنددقیقه‌ای "
+                "به Whisper محلی سنگین منتقل نشد. جزئیات: " + str(exc)[:700]
+            ) from exc
 
     cached = audio_path.parent / "lyrics_whisper_medium.txt"
     if cached.is_file() and cached.stat().st_size:
@@ -178,8 +185,6 @@ def _whisper_medium_transcribe(audio_path: Path) -> str:
     model = Path.home() / "whisper.cpp" / "models" / "ggml-medium.bin"
     if not whisper.is_file() or not model.is_file():
         reason = f"موتور/مدل محلی Whisper پیدا نشد: {whisper} / {model}"
-        if groq_error:
-            reason += f"؛ خطای Groq: {groq_error}"
         return _groq_fallback_transcribe(audio_path, reason)
 
     output_prefix = audio_path.parent / "lyrics_whisper_medium"
