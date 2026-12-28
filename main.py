@@ -7,6 +7,7 @@ import asyncio
 import logging
 import urllib.parse
 import urllib.request
+from types import SimpleNamespace
 from pathlib import Path
 
 import requests
@@ -1474,15 +1475,43 @@ def main():
         .build()
     )
 
-    if app.job_queue is None:
-        raise RuntimeError('Telegram JobQueue is unavailable')
-    app.job_queue.run_repeating(
-        retry_queued_instagram_jobs,
-        interval=60,
-        first=30,
-        name='instagram-queued-retry',
-    )
-    print("INSTAGRAM_RETRY_SCHEDULER: REGISTERED", flush=True)
+    if app.job_queue is not None:
+        app.job_queue.run_repeating(
+            retry_queued_instagram_jobs,
+            interval=60,
+            first=30,
+            name='instagram-queued-retry',
+        )
+        print("INSTAGRAM_RETRY_SCHEDULER: JOBQUEUE", flush=True)
+    else:
+        # Keep retry/recovery operational even if PTB's optional JobQueue
+        # integration is unavailable in the local Python environment.
+        async def instagram_retry_fallback(application):
+            async def retry_loop():
+                while True:
+                    try:
+                        await retry_queued_instagram_jobs(
+                            SimpleNamespace(bot=application.bot)
+                        )
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception:
+                        log.exception("Instagram fallback retry loop failed")
+                    await asyncio.sleep(60)
+
+            application.bot_data["_instagram_retry_task"] = asyncio.create_task(
+                retry_loop(), name="instagram-queued-retry-fallback"
+            )
+
+        async def stop_instagram_retry_fallback(application):
+            task = application.bot_data.pop("_instagram_retry_task", None)
+            if task is not None:
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+
+        app.post_init = instagram_retry_fallback
+        app.post_shutdown = stop_instagram_retry_fallback
+        print("INSTAGRAM_RETRY_SCHEDULER: ASYNC_FALLBACK", flush=True)
 
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("help", help_cmd))
