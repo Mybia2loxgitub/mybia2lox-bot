@@ -679,9 +679,9 @@ async def handle_instagram_auto_link(update, context) -> None:
         _status(shortcode, url, "awaiting_metadata", "منتظر نام خواننده و آهنگ از مدیر")
         await status_msg.edit_text(
             "✅ آماده‌سازی پست تمام شد؛ هنوز در سایت منتشر نشده است.\n\n"
-            "لطفاً نام خواننده و نام آهنگ را در یک پیام و با این قالب بفرست:\n"
-            "نام خواننده | نام آهنگ\n\n"
-            "مثال: شاهرخ | هوا دلپذیر شد\n"
+            "لطفاً فقط این دو مورد را در دو خط جداگانه بنویس و بفرست:\n"
+            "نام خواننده: مانیار\n"
+            "نام آهنگ: می‌ترسیدم\n\n"
             "پس از دریافت پاسخ، دسته‌بندی خواننده ساخته و پست با همان قالب قبلی منتشر می‌شود."
         )
     except Exception as exc:
@@ -719,7 +719,13 @@ async def handle_instagram_metadata_reply(update, context) -> None:
         return
 
     raw = (msg.text or "").strip()
-    if "|" in raw:
+    # Accept the new labeled two-line format; keep the old formats compatible.
+    artist = song = ""
+    labeled_artist = re.search(r"(?im)^\\s*(?:نام\\s*)?خواننده\\s*[:：-]\\s*(.+?)\\s*$", raw)
+    labeled_song = re.search(r"(?im)^\\s*(?:نام\\s*)?آهنگ\\s*[:：-]\\s*(.+?)\\s*$", raw)
+    if labeled_artist and labeled_song:
+        artist, song = labeled_artist.group(1).strip(), labeled_song.group(1).strip()
+    elif "|" in raw:
         artist, song = [part.strip() for part in raw.split("|", 1)]
     else:
         parts = [part.strip() for part in raw.splitlines() if part.strip()]
@@ -728,8 +734,9 @@ async def handle_instagram_metadata_reply(update, context) -> None:
     from telegram.ext import ApplicationHandlerStop
     if not artist or not song:
         await msg.reply_text(
-            "نام هر دو مورد لازم است. لطفاً به این شکل بفرست:\n"
-            "نام خواننده | نام آهنگ"
+            "هر دو مورد لازم است؛ لطفاً در دو خط جداگانه بفرست:\n"
+            "نام خواننده: مانیار\n"
+            "نام آهنگ: می‌ترسیدم"
         )
         raise ApplicationHandlerStop
 
