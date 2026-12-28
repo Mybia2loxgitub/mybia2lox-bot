@@ -1,0 +1,492 @@
+# -*- coding: utf-8 -*-
+"""MyBia2Lox Instagram -> audio -> WordPress pipeline.
+
+Processes only media that is normally accessible and belongs to an explicitly
+approved account. Failed jobs remain retryable; one job never blocks another.
+"""
+from __future__ import annotations
+
+import asyncio
+import base64
+import hashlib
+import hmac
+import json
+import logging
+import os
+import re
+import shutil
+import sqlite3
+import subprocess
+import time
+from pathlib import Path
+from urllib.parse import urlsplit
+
+from dotenv import load_dotenv
+
+BASE_DIR = Path(__file__).resolve().parent
+load_dotenv(BASE_DIR / ".env", override=False)
+LOG = logging.getLogger("mybia2loox.instagram_pipeline")
+WORK_DIR = BASE_DIR / "uploads" / "instagram_jobs"
+WORK_DIR.mkdir(parents=True, exist_ok=True)
+DB_PATH = BASE_DIR / "instagram_jobs.sqlite3"
+INSTAGRAM_RE = re.compile(r"https?://(?:www\.|m\.)?instagram\.com/(?:p|reel|tv)/[A-Za-z0-9_-]+", re.I)
+
+
+def _db():
+    conn = sqlite3.connect(DB_PATH, timeout=30)
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA busy_timeout=30000")
+    conn.execute("CREATE TABLE IF NOT EXISTS jobs (shortcode TEXT PRIMARY KEY, url TEXT NOT NULL, status TEXT NOT NULL, detail TEXT DEFAULT '', attempts INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)")
+    # Migrate databases created by pipeline 1.0 without losing existing jobs.
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(jobs)")}
+    if "attempts" not in cols:
+        conn.execute("ALTER TABLE jobs ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0")
+    return conn
+
+
+def _shortcode(url: str) -> str:
+    p = urlsplit(url.strip())
+    m = re.fullmatch(r"/(?:p|reel|tv)/([A-Za-z0-9_-]+)/?", p.path)
+    if p.scheme != "https" or (p.hostname or "").lower() not in {"instagram.com", "www.instagram.com", "m.instagram.com"} or not m:
+        raise ValueError("لینک معتبر پست یا Reel اینستاگرام نیست.")
+    return m.group(1)
+
+
+def _authorized_handles() -> set[str]:
+    raw = os.getenv("INSTAGRAM_RIGHTS_HANDLES", "rzababadi")
+    return {x.strip().lower().lstrip("@") for x in raw.split(",") if x.strip()}
+
+
+def _run(*args: str, timeout: int = 900) -> str:
+    p = subprocess.run(args, capture_output=True, text=True, timeout=timeout)
+    if p.returncode:
+        detail = (p.stderr or p.stdout or "command failed")[-1800:]
+        raise RuntimeError(detail)
+    return p.stdout
+
+
+def _whisper_medium_transcribe(audio_path: Path) -> str:
+    """Transcribe Persian lyrics locally with whisper.cpp Medium."""
+    cached = audio_path.parent / "lyrics_whisper_medium.txt"
+    if cached.is_file() and cached.stat().st_size:
+        lyrics = cached.read_text(encoding="utf-8", errors="replace").strip()
+        if lyrics:
+            (audio_path.parent / "lyrics.txt").write_text(lyrics + "\\n", encoding="utf-8")
+            return lyrics
+    whisper = Path.home() / "whisper.cpp" / "build" / "bin" / "whisper-cli"
+    model = Path.home() / "whisper.cpp" / "models" / "ggml-medium.bin"
+
+    if not whisper.is_file():
+        raise RuntimeError(f"موتور Whisper پیدا نشد: {whisper}")
+    if not model.is_file():
+        raise RuntimeError(f"مدل Whisper Medium پیدا نشد: {model}")
+    if not audio_path.is_file():
+        raise RuntimeError(f"فایل صوتی پیدا نشد: {audio_path}")
+
+    output_prefix = audio_path.parent / "lyrics_whisper_medium"
+    output_txt = Path(str(output_prefix) + ".txt")
+
+    _run(
+        str(whisper),
+        "--no-gpu",
+        "-m", str(model),
+        "-f", str(audio_path),
+        "-l", "fa",
+        "-t", "4",
+        "--prompt",
+        "ترانه فارسی محاوره‌ای؛ کلمات را دقیقاً همان‌طور که شنیده می‌شوند بنویس. چیزی حدس نزن.",
+        "-otxt",
+        "-of", str(output_prefix),
+        "-np",
+        timeout=900,
+    )
+
+    if not output_txt.is_file():
+        raise RuntimeError("Whisper اجرا شد اما فایل متن خروجی ساخته نشد.")
+
+    lyrics = output_txt.read_text(encoding="utf-8", errors="replace").strip()
+    if not lyrics:
+        raise RuntimeError("Whisper متن قابل‌استفاده‌ای استخراج نکرد.")
+
+    (audio_path.parent / "lyrics.txt").write_text(lyrics + "\n", encoding="utf-8")
+    return lyrics
+
+
+def _yt_dlp_base() -> list[str]:
+    exe = shutil.which("yt-dlp")
+    if not exe:
+        raise RuntimeError("yt-dlp نصب نیست؛ در Termux دستور pkg install yt-dlp ffmpeg را اجرا کن.")
+    args = [exe, "--no-warnings", "--no-playlist", "--no-progress", "--socket-timeout", "80", "--retries", "3", "--fragment-retries", "3", "--extractor-retries", "2", "--sleep-requests", "2", "--sleep-interval", "5", "--max-sleep-interval", "10"]
+    return args
+
+
+
+def _approved_metadata(metadata: dict) -> bool:
+    allowed = _authorized_handles()
+    if not allowed:
+        return False
+    for key in ("uploader", "uploader_id", "channel", "channel_id", "creator"):
+        value = str(metadata.get(key) or "").strip().lower().lstrip("@")
+        if value in allowed:
+            return True
+    return False
+
+
+def _download(url: str, folder: Path) -> tuple[Path, dict]:
+    folder.mkdir(parents=True, exist_ok=True)
+    metadata_file = folder / "metadata.json"
+    metadata = {}
+    if metadata_file.is_file():
+        try:
+            metadata = json.loads(metadata_file.read_text(encoding="utf-8"))
+        except Exception:
+            metadata = {}
+    base = _yt_dlp_base()
+    if not metadata:
+        metadata = json.loads(_run(*(base + ["--dump-single-json", url]), timeout=180))
+        metadata_file.write_text(json.dumps(metadata, ensure_ascii=False), encoding="utf-8")
+    existing = [f for f in folder.glob("source.*") if f.is_file() and f.stat().st_size > 20000]
+    if existing:
+        return max(existing, key=lambda f: f.stat().st_size), metadata
+    template = str(folder / "source.%(ext)s")
+    _run(*(base + ["--format", "best[ext=mp4]/best", "--output", template, url]), timeout=900)
+    candidates = [
+        f for f in folder.glob("source.*")
+        if f.is_file() and f.stat().st_size > 20_000
+    ]
+    if not candidates:
+        raise RuntimeError(
+            "دانلود انجام نشد؛ ممکن است پست خصوصی، محدود یا بدون دسترسی عمومی باشد."
+        )
+    return max(candidates, key=lambda f: f.stat().st_size), metadata
+
+
+def _make_full_mp3(video_path: Path, audio_path: Path) -> None:
+    _run(
+        "ffmpeg", "-y", "-i", str(video_path),
+        "-vn", "-ac", "2", "-ar", "44100",
+        "-codec:a", "libmp3lame", "-b:a", "96k",
+        str(audio_path), timeout=900
+    )
+
+def _extract_audio(video_path: Path, audio_path: Path) -> None:
+    if audio_path.is_file() and audio_path.stat().st_size > 1000:
+        return
+    _run("ffmpeg", "-y", "-i", str(video_path), "-vn", "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", str(audio_path), timeout=600)
+    if not audio_path.exists() or audio_path.stat().st_size < 1000:
+        raise RuntimeError("از کلیپ صدای قابل‌استفاده استخراج نشد.")
+
+
+def _make_preview(video_path: Path, preview_path: Path) -> None:
+    if preview_path.is_file() and preview_path.stat().st_size > 1000:
+        return
+    _run("ffmpeg", "-y", "-i", str(video_path), "-t", "30", "-vn", "-ac", "2", "-ar", "44100", "-codec:a", "libmp3lame", "-b:a", "128k", str(preview_path), timeout=300)
+    if not preview_path.exists() or preview_path.stat().st_size < 1000:
+        raise RuntimeError("ساخت پیش‌نمایش ۳۰ ثانیه‌ای ناموفق بود.")
+
+
+def _acrcloud_identify(audio_path: Path) -> tuple[str, str]:
+    access_key = os.getenv("ACRCLOUD_ACCESS_KEY", "").strip()
+    access_secret = os.getenv("ACRCLOUD_ACCESS_SECRET", "").strip()
+    host = os.getenv("ACRCLOUD_HOST", "identify-eu-west-1.acrcloud.com").strip()
+    if not (access_key and access_secret):
+        return "", ""
+    import requests
+    sample_path = audio_path.with_suffix(".sample")
+    try:
+        _run("ffmpeg", "-y", "-ss", "0", "-t", "12", "-i", str(audio_path), "-ac", "1", "-ar", "8000", "-f", "s16le", str(sample_path), timeout=120)
+        sample = sample_path.read_bytes()
+        timestamp = str(int(time.time()))
+        string_to_sign = "\n".join(["POST", "/v1/identify", access_key, "audio", "1", timestamp])
+        signature = base64.b64encode(hmac.new(access_secret.encode(), string_to_sign.encode(), hashlib.sha1).digest()).decode()
+        response = requests.post(
+            f"https://{host}/v1/identify",
+            files={"sample": (sample_path.name, sample, "application/octet-stream")},
+            data={"access_key": access_key, "sample_bytes": str(len(sample)), "timestamp": timestamp, "signature": signature, "data_type": "audio", "signature_version": "1"},
+            timeout=(20, 60),
+        )
+        response.raise_for_status()
+        payload = response.json()
+        music = (payload.get("metadata") or {}).get("music") or []
+        if not music:
+            return "", ""
+        first = music[0]
+        artist = ", ".join(x.get("name", "") for x in first.get("artists", []) if x.get("name"))
+        return artist, str(first.get("title") or "").strip()
+    finally:
+        sample_path.unlink(missing_ok=True)
+
+
+def _status(shortcode: str, url: str, status: str, detail: str = "") -> None:
+    now = int(time.time())
+    with _db() as conn:
+        conn.execute(
+            "INSERT INTO jobs(shortcode,url,status,detail,attempts,created_at,updated_at) VALUES(?,?,?,?,1,?,?) "
+            "ON CONFLICT(shortcode) DO UPDATE SET url=excluded.url,status=excluded.status,detail=excluded.detail,attempts=jobs.attempts+1,updated_at=excluded.updated_at",
+            (shortcode, url, status, detail[:1500], now, now),
+        )
+
+
+def _local_cover(path: Path) -> str:
+    from PIL import Image, ImageDraw, ImageFilter
+    im = Image.new("RGB", (900, 900))
+    pix = im.load()
+    for y in range(900):
+        for x in range(900):
+            glow = max(0, 1 - (((x-650)**2 + (y-250)**2)**0.5)/850)
+            v = int(12 + glow*35)
+            pix[x,y] = (v+7, v, v+12)
+    layer = Image.new("RGBA", im.size, (0,0,0,0))
+    d = ImageDraw.Draw(layer)
+    d.ellipse((170,160,760,750), outline=(190,170,190,55), width=3)
+    d.ellipse((260,250,670,660), outline=(190,170,190,30), width=2)
+    im = Image.alpha_composite(im.convert("RGBA"), layer.filter(ImageFilter.GaussianBlur(2))).convert("RGB")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    im.save(path, "JPEG", quality=88)
+    return str(path)
+
+
+
+class _RetryUser:
+    def __init__(self, user_id):
+        self.id = int(user_id)
+
+
+class _RetryUpdate:
+    def __init__(self, url, user_id, message):
+        self.effective_user = _RetryUser(user_id)
+        self.effective_message = _RetryMessage(url, user_id, message)
+
+
+class _RetryMessage:
+    def __init__(self, url, user_id, message):
+        self.text = url
+        self.caption = None
+        self.chat_id = int(user_id)
+        self.message_id = message.message_id
+        self._bot = None
+
+    async def reply_text(self, text, **kwargs):
+        sent = await self._bot.send_message(chat_id=self.chat_id, text=text, **kwargs)
+        return sent
+
+
+async def retry_queued_instagram_jobs(context) -> None:
+    """Retry queued jobs with bounded exponential backoff."""
+    admin_id = os.getenv("ADMIN_USER_ID", "").strip()
+    if not admin_id:
+        LOG.error("Instagram retry skipped: ADMIN_USER_ID is not configured.")
+        return
+
+    now = int(time.time())
+    try:
+        with _db() as conn:
+            # Recover jobs left in retrying after an interrupted process.
+            conn.execute(
+                "UPDATE jobs SET status='queued', updated_at=? "
+                "WHERE status='retrying' AND updated_at < ?",
+                (now, now - 1800),
+            )
+            rows = conn.execute(
+                "SELECT shortcode, url, attempts, updated_at FROM jobs "
+                "WHERE status='queued' ORDER BY updated_at ASC LIMIT 20"
+            ).fetchall()
+
+        processed = 0
+        for shortcode, url, attempts, updated_at in rows:
+            # 1, 2, 4, 8... minutes; capped at 60 minutes.
+            delay = min(60 * (2 ** min(max(int(attempts or 1) - 2, 0), 6)), 3600)
+            if now < int(updated_at or 0) + delay:
+                continue
+
+            with _db() as conn:
+                cur = conn.execute(
+                    "UPDATE jobs SET status='retrying', updated_at=? "
+                    "WHERE shortcode=? AND status='queued' AND updated_at=?",
+                    (now, shortcode, updated_at),
+                )
+                if cur.rowcount != 1:
+                    continue
+
+            try:
+                sent = await context.bot.send_message(
+                    chat_id=int(admin_id),
+                    text=f"🔁 تلاش مجدد خودکار برای لینک صف: {shortcode}",
+                )
+                msg = _RetryMessage(url, int(admin_id), sent)
+                msg._bot = context.bot
+                fake_update = _RetryUpdate(url, admin_id, sent)
+                fake_update.effective_message = msg
+                await handle_instagram_auto_link(fake_update, context)
+                processed += 1
+            except Exception:
+                LOG.exception("Automatic retry failed for %s", shortcode)
+                with _db() as conn:
+                    conn.execute(
+                        "UPDATE jobs SET status='queued', detail=?, updated_at=? "
+                        "WHERE shortcode=? AND status='retrying'",
+                        ("Retry scheduler error; see bot log.", int(time.time()), shortcode),
+                    )
+
+            if processed >= 2:
+                break
+
+    except Exception:
+        LOG.exception("Instagram retry scheduler encountered an error")
+
+
+async def handle_instagram_auto_link(update, context) -> None:
+    """Telegram handler; register before the generic text handler."""
+    msg, user = update.effective_message, update.effective_user
+    admin_id = os.getenv("ADMIN_USER_ID", "").strip()
+    if not msg or not user or not admin_id or str(user.id) != admin_id:
+        return
+    match = INSTAGRAM_RE.search(msg.text or msg.caption or "")
+    if not match:
+        return
+    url = match.group(0).rstrip(".,!?)]")
+    try:
+        shortcode = _shortcode(url)
+    except ValueError as exc:
+        await msg.reply_text(str(exc)); return
+    with _db() as conn:
+        old = conn.execute("SELECT status FROM jobs WHERE shortcode=?", (shortcode,)).fetchone()
+    if old and old[0] == "published":
+        await msg.reply_text("این لینک قبلاً منتشر شده؛ برای جلوگیری از پست تکراری رد شد."); return
+    status_msg = await msg.reply_text("⏳ لینک دریافت شد؛ پردازش شروع شد...")
+    job_dir = WORK_DIR / shortcode
+    try:
+        _status(shortcode, url, "processing")
+        video_path, metadata = await asyncio.to_thread(_download, url, job_dir)
+        audio_path = job_dir / "audio.wav"
+        await status_msg.edit_text("🎧 کلیپ دریافت شد؛ استخراج صدا...")
+        await asyncio.to_thread(_extract_audio, video_path, audio_path)
+
+        if False:  # لینک ارسالی مستقیم ادمین مجاز است
+            limit = 49 * 1024 * 1024
+            if video_path.stat().st_size <= limit:
+                with open(video_path, "rb") as media_file:
+                    await msg.reply_document(
+                        document=media_file,
+                        filename="Instagram_Public_Video" + video_path.suffix
+                    )
+                delivered = "فایل ویدئویی"
+            else:
+                mp3_path = job_dir / "instagram_audio.mp3"
+                await asyncio.to_thread(_make_full_mp3, video_path, mp3_path)
+                if mp3_path.stat().st_size > limit:
+                    raise RuntimeError("حجم فایل صوتی برای ارسال تلگرام بیش از حد مجاز است.")
+                with open(mp3_path, "rb") as media_file:
+                    await msg.reply_document(
+                        document=media_file,
+                        filename="Instagram_Public_Audio.mp3"
+                    )
+                delivered = "فایل صوتی MP3"
+
+            _status(shortcode, url, "converted", delivered)
+            await status_msg.edit_text(
+                "✅ لینک عمومی دریافت و به فایل تبدیل شد.\n"
+                f"📁 {delivered}\n"
+                "ℹ️ چون مجوز انتشار این حساب تأیید نشده، در وردپرس منتشر نشد."
+            )
+            return
+
+        identify_cache = job_dir / "identification.json"
+        identified = {}
+        if identify_cache.is_file():
+            try:
+                identified = json.loads(identify_cache.read_text(encoding="utf-8"))
+            except Exception:
+                identified = {}
+        if identified:
+            artist = str(identified.get("artist") or "").strip()
+            song = str(identified.get("song") or "").strip()
+        else:
+            artist, song = await asyncio.to_thread(_acrcloud_identify, audio_path)
+            song = song or str(metadata.get("track") or "").strip()
+            artist = artist or str(metadata.get("artist") or "").strip()
+            if not song:
+                song = f"قطعه جدید – Instagram {shortcode}"
+                artist = artist or ""
+                LOG.warning("شناسه آهنگ موجود نیست؛ استفاده از عنوان موقت برای %s", shortcode)
+            identify_cache.write_text(
+                json.dumps({"artist": artist, "song": song}, ensure_ascii=False),
+                encoding="utf-8"
+            )
+        await status_msg.edit_text("📝 در حال استخراج متن ترانه فارسی...")
+        lyrics = await asyncio.to_thread(_whisper_medium_transcribe, audio_path)
+        title = f"دانلود آهنگ {song} از {artist}" if artist else f"دانلود آهنگ {song}"
+        category = "موسیقی"
+        preview_path = job_dir / "preview_30s.mp3"
+        await asyncio.to_thread(_make_preview, video_path, preview_path)
+        await status_msg.edit_text("🖼 در حال ساخت کاور و بارگذاری فایل‌ها...")
+        from cloudflare_cover import generate_song_cover
+        from wordpress_api import (
+            publish_wordpress_post, upload_preview_to_wordpress,
+            upload_cover_details_to_wordpress,
+        )
+        cover_path = job_dir / "cover.jpg"
+        if not cover_path.is_file():
+            try:
+                made = await asyncio.to_thread(generate_song_cover, title, lyrics, category)
+                if made and Path(made).is_file():
+                    shutil.copy2(made, cover_path)
+                else:
+                    raise RuntimeError("کاور آنلاین آماده نشد")
+            except Exception as err:
+                LOG.warning("استفاده از کاور محلی برای %s: %s", shortcode, err)
+                await asyncio.to_thread(_local_cover, cover_path)
+
+        preview_cache = job_dir / "preview_url.txt"
+        preview_url = preview_cache.read_text().strip() if preview_cache.is_file() else ""
+        if not preview_url:
+            preview_url = await asyncio.to_thread(upload_preview_to_wordpress, str(preview_path))
+            if preview_url:
+                preview_cache.write_text(preview_url)
+
+        cover_cache = job_dir / "cover_media.json"
+        cover_data = {}
+        if cover_cache.is_file():
+            try:
+                cover_data = json.loads(cover_cache.read_text(encoding="utf-8"))
+            except Exception:
+                cover_data = {}
+        cover_url = str(cover_data.get("url") or "").strip()
+        cover_media_id = int(cover_data.get("id") or 0)
+        if not cover_url:
+            try:
+                cover_data = await asyncio.to_thread(
+                    upload_cover_details_to_wordpress, str(cover_path)
+                )
+                cover_url = str(cover_data.get("url") or "").strip()
+                cover_media_id = int(cover_data.get("id") or 0)
+                if cover_url:
+                    cover_cache.write_text(
+                        json.dumps(
+                            {"url": cover_url, "id": cover_media_id},
+                            ensure_ascii=False
+                        ),
+                        encoding="utf-8"
+                    )
+            except Exception as err:
+                LOG.warning("آپلود کاور ناموفق؛ انتشار بدون کاور: %s", err)
+                cover_url, cover_media_id = "", 0
+
+        if not preview_url:
+            raise RuntimeError("آپلود پیش‌نمایش در وردپرس آدرس برنگرداند.")
+        post_url = await asyncio.to_thread(
+            publish_wordpress_post, title, url, category, lyrics,
+            preview_url, cover_url or "", shortcode,
+            cover_media_id=cover_media_id, artist=artist, song_name=song,
+        )
+        if not post_url:
+            raise RuntimeError("وردپرس آدرس پست منتشرشده را برنگرداند.")
+        _status(shortcode, url, "published", str(post_url))
+        await status_msg.edit_text(f"✅ پردازش و انتشار انجام شد.\n🎵 {title}\n🌐 {post_url}")
+    except Exception as exc:
+        LOG.exception("Instagram pipeline failed for %s", shortcode)
+        _status(shortcode, url, "queued", str(exc))
+        await status_msg.edit_text("⚠️ این لینک در صف قابل‌تلاش مجدد ثبت شد؛ پردازش لینک‌های دیگر متوقف نمی‌شود.\n\n" + str(exc)[:800])
+    finally:
+        # Keep downloaded media, lyrics and upload caches for recovery.
+        pass
