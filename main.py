@@ -1702,9 +1702,11 @@ def main():
 
     app.add_handler(
         MessageHandler(
-            filters.VIDEO
-            | filters.VIDEO_NOTE
-            | filters.Document.VIDEO,
+            (
+                filters.VIDEO
+                | filters.VIDEO_NOTE
+                | filters.Document.VIDEO
+            ) & ~filters.User(user_id=int(ADMIN_USER_ID)),
             handle_video
         )
     )
