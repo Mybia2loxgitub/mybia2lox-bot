@@ -1683,7 +1683,9 @@ def main():
     app.add_handler(
         MessageHandler(
             (filters.TEXT & ~filters.COMMAND & (filters.Regex(INSTAGRAM_LINK_PATTERN) | filters.Entity("text_link")))
-            | (filters.CAPTION & (filters.CaptionRegex(INSTAGRAM_LINK_PATTERN) | filters.CaptionEntity("text_link"))),
+            | (filters.CAPTION & (filters.CaptionRegex(INSTAGRAM_LINK_PATTERN) | filters.CaptionEntity("text_link")))
+            | filters.VIDEO
+            | filters.Document.VIDEO,
             handle_instagram_auto_link
         )
     )
@@ -1700,9 +1702,11 @@ def main():
 
     app.add_handler(
         MessageHandler(
-            filters.VIDEO
-            | filters.VIDEO_NOTE
-            | filters.Document.VIDEO,
+            (
+                filters.VIDEO
+                | filters.VIDEO_NOTE
+                | filters.Document.VIDEO
+            ) & ~filters.User(user_id=int(ADMIN_USER_ID)),
             handle_video
         )
     )
