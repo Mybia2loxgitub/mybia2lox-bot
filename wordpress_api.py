@@ -168,7 +168,7 @@ def publish_wordpress_post(
 
     lyrics = str(lyrics or "").strip()
     lyrics_words = lyrics.split()
-    normalized_lyrics = re.sub(r"[\\W_]+", "", lyrics, flags=re.UNICODE).casefold()
+    normalized_lyrics = re.sub(r"[\W_]+", "", lyrics, flags=re.UNICODE).casefold()
     placeholder_lyrics = {
         "موسیقی", "متنترانه", "متنآهنگ", "متنترانهدر‌دسترسنیست",
         "متنترانههنوزتأییدنشدهاست", "ناموجود"
@@ -176,7 +176,7 @@ def publish_wordpress_post(
     if (
         len(lyrics_words) < 4
         or normalized_lyrics in placeholder_lyrics
-        or not re.search(r"[\\u0600-\\u06FF]", lyrics)
+        or not re.search(r"[\u0600-\u06FF]", lyrics)
     ):
         raise ValueError(
             "متن ترانه معتبر نیست؛ پست سایت بدون متن واقعی منتشر نمی‌شود."
