@@ -166,20 +166,20 @@ def publish_wordpress_post(
         if isinstance(found, list) and found and found[0].get("link"):
             return found[0]["link"]
 
-    lyrics = str(lyrics or "").strip()
-    lyrics_words = lyrics.split()
-    normalized_lyrics = re.sub(r"[\W_]+", "", lyrics, flags=re.UNICODE).casefold()
+    lyrics = str(lyrics or "").replace("\r\n", "\n").replace("\r", "\n").strip()
+    normalized_lyrics = re.sub(r"[\W_]+", "", lyrics, flags=re.UNICODE)
+    normalized_lyrics = normalized_lyrics.replace("\u200c", "").casefold()
     placeholder_lyrics = {
         "موسیقی", "متنترانه", "متنآهنگ", "متنترانهدر‌دسترسنیست",
         "متنترانههنوزتأییدنشدهاست", "ناموجود"
     }
     if (
-        len(lyrics_words) < 4
+        not lyrics
         or normalized_lyrics in placeholder_lyrics
         or not re.search(r"[\u0600-\u06FF]", lyrics)
     ):
         raise ValueError(
-            "متن ترانه معتبر نیست؛ پست سایت بدون متن واقعی منتشر نمی‌شود."
+            "متن ترانه خالی یا نامعتبر است؛ پست سایت بدون متن فارسی منتشر نمی‌شود."
         )
 
     post_title = (title or "").strip()
