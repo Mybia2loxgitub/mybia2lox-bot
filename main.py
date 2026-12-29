@@ -887,64 +887,15 @@ async def handle_video(
     update: Update,
     context: ContextTypes.DEFAULT_TYPE
 ):
-    """پردازش کلیپ ویدئویی و دریافت عنوان دستی، مانند فایل صوتی."""
+    """Compatibility entry point: use the same Instagram pipeline as URL submissions."""
     if not is_admin(update):
         await update.effective_message.reply_text("دسترسی ندارید.")
         return
 
-    msg = update.effective_message
-    media = msg.video or msg.video_note or msg.document
-    if not media:
-        return
-
-    try:
-        transcription = await transcribe_media(msg, context)
-
-        await msg.reply_text(
-            "📝 متن نهایی تشخیص داده‌شده از کلیپ:\\n\\n"
-            + transcription["final_text"][:3500]
-        )
-        await send_transcription_files(msg, transcription)
-
-    except Exception:
-        log.exception("Video transcription failed")
-        await msg.reply_text(
-            "⚠️ متن‌نگاری این کلیپ انجام نشد؛ درخواست انتشار ساخته نشد."
-        )
-        return
-
-    duration = getattr(media, "duration", None)
-    duration_text = (
-        f"{duration // 60}:{duration % 60:02d}"
-        if duration
-        else "نامشخص"
-    )
-
-    media_type = "video" if (msg.video or msg.video_note) else "document"
-    manual_title = (msg.caption or "").strip()
-
-    data = {
-        "file_id": media.file_id,
-        "file_name": getattr(media, "file_name", None) or getattr(media, "title", None) or "source.bin",
-        "media_type": media_type,
-        "title": manual_title,
-        "category": detect_category(manual_title),
-        "duration": duration_text,
-        "lyrics": transcription["final_text"],
-        "transcript_dir": transcription["save_dir"],
-    }
-    context.user_data["pending_audio"] = data
-
-    if not manual_title:
-        await msg.reply_text(
-            "✍️ متن کلیپ آماده شد. حالا فقط عنوان پست را در یک پیام جداگانه بفرست.\\n\\n"
-            "مثال: دانلود آهنگ در سکوت شب از علیسون\\n\\n"
-            "عنوان از نام فایل یا جمله اول ترانه حدس زده نمی‌شود."
-        )
-        return
-
-    await show_audio_publish_options(msg, data)
-
+    # Keep one processing and metadata flow for both Instagram URLs and
+    # administrator-uploaded Telegram videos. Do not send intermediate
+    # transcription files or use the legacy title-only prompt here.
+    await handle_instagram_auto_link(update, context)
 
 
 
