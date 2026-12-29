@@ -656,27 +656,34 @@ async def handle_instagram_auto_link(update, context) -> None:
         url = "telegram://" + unique_id
     else:
         raw_text = msg.text or msg.caption or ""
-        match = INSTAGRAM_RE.search(raw_text)
+        if raw_text.startswith("telegram://") and getattr(msg, "_instagram_retry_claim", False):
+            # Internal retry of a previously stored Telegram upload.
+            url = raw_text
+            unique_id = url[len("telegram://"):]
+            shortcode = "tg_" + hashlib.sha256(unique_id.encode("utf-8")).hexdigest()[:20]
+            is_telegram_video = True
+        else:
+            match = INSTAGRAM_RE.search(raw_text)
 
-        # Telegram text links can hide the actual URL behind display text.
-        if not match:
-            entities = list(getattr(msg, "entities", None) or [])
-            entities += list(getattr(msg, "caption_entities", None) or [])
-            for entity in entities:
-                if getattr(entity, "type", None) == "text_link":
-                    hidden_url = getattr(entity, "url", None) or ""
-                    match = INSTAGRAM_RE.search(hidden_url)
-                    if match:
-                        break
-        if not match:
-            return
-        url = match.group(0).rstrip(".,!?؛،)]}»")
-        if url.lower().startswith("http://"):
-            url = "https://" + url[7:]
-        try:
-            shortcode = _shortcode(url)
-        except ValueError as exc:
-            await msg.reply_text(str(exc)); return
+            # Telegram text links can hide the actual URL behind display text.
+            if not match:
+                entities = list(getattr(msg, "entities", None) or [])
+                entities += list(getattr(msg, "caption_entities", None) or [])
+                for entity in entities:
+                    if getattr(entity, "type", None) == "text_link":
+                        hidden_url = getattr(entity, "url", None) or ""
+                        match = INSTAGRAM_RE.search(hidden_url)
+                        if match:
+                            break
+            if not match:
+                return
+            url = match.group(0).rstrip(".,!?؛،)]}»")
+            if url.lower().startswith("http://"):
+                url = "https://" + url[7:]
+            try:
+                shortcode = _shortcode(url)
+            except ValueError as exc:
+                await msg.reply_text(str(exc)); return
     with _db() as conn:
         old = conn.execute("SELECT status FROM jobs WHERE shortcode=?", (shortcode,)).fetchone()
     if old and old[0] == "published":
