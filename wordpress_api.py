@@ -177,8 +177,8 @@ def publish_wordpress_post(
     while lyric_lines and lyric_lines[-1].casefold() in placeholder_lines:
         lyric_lines.pop()
     lyrics = "\n".join(lyric_lines).strip()
-    lyrics = re.sub(r"^(?:موسیقی)\\s+", "", lyrics).strip()
-    lyrics = re.sub(r"\\s+(?:موسیقی)$", "", lyrics).strip()
+    lyrics = re.sub(r"^(?:موسیقی)\s+", "", lyrics).strip()
+    lyrics = re.sub(r"\s+(?:موسیقی)$", "", lyrics).strip()
     lyric_words = re.findall(r"[\u0600-\u06FF]+", lyrics)
     normalized_lyrics = re.sub(r"[\W_]+", "", lyrics, flags=re.UNICODE)
     normalized_lyrics = normalized_lyrics.replace("\u200c", "").casefold()
