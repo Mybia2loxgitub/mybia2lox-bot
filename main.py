@@ -18,7 +18,9 @@ from dotenv import load_dotenv
 from mutagen import File as MutagenFile
 from wordpress_api import publish_wordpress_post, upload_preview_to_wordpress, upload_cover_to_wordpress, upload_cover_details_to_wordpress
 from cloudflare_cover import generate_song_cover
-from media_transcription import transcribe_media, send_transcription_files
+from media_transcription import (
+    transcribe_media, send_transcription_files, looks_suspicious
+)
 from instagram_auto_pipeline import (
     handle_instagram_auto_link, handle_instagram_metadata_reply,
     retry_queued_instagram_jobs,
@@ -1287,6 +1289,15 @@ async def publish_audio_button(
     channel_ok = False
     blog_ok = False
     errors = []
+
+    # متن نامعتبر نباید به‌عنوان متن ترانه در سایت منتشر شود.
+    # انتشار کانال در صورت انتخاب مستقل باقی می‌ماند.
+    if publish_blog and looks_suspicious(data.get("lyrics", "")):
+        publish_blog = False
+        errors.append(
+            "انتشار سایت انجام نشد: متن ترانه معتبر در دسترس نیست؛ "
+            "عبارت‌هایی مثل «موسیقی» به‌عنوان متن آهنگ پذیرفته نمی‌شوند."
+        )
 
     # انتشار در کانال، در صورت انتخاب
     if publish_channel:
