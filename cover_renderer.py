@@ -7,10 +7,10 @@ FONT_DIR = Path("/system/fonts")
 MONTAGE_FONT = BASE_DIR / "fonts" / "Montage-Demo.ttf"
 
 
-def make_cover(background_path, emotional_word, output_path=None):
+def make_cover(background_path, emotional_word=None, output_path=None):
+    """Create clean square cinematic artwork without text, logos or watermarks."""
     background_path = Path(background_path)
-
-    if not background_path.exists():
+    if not background_path.is_file():
         raise FileNotFoundError("تصویر پس‌زمینه پیدا نشد.")
 
     if output_path is None:
@@ -19,85 +19,33 @@ def make_cover(background_path, emotional_word, output_path=None):
     output_path = Path(output_path)
     output_path.parent.mkdir(parents=True, exist_ok=True)
 
-    # Square cinematic composition
     image = Image.open(background_path).convert("RGB")
     image = ImageOps.fit(
         image,
         (1200, 1200),
         method=Image.Resampling.LANCZOS,
-        centering=(0.5, 0.5)
+        centering=(0.5, 0.5),
     ).convert("RGBA")
 
-    # Dark cinematic bottom gradient
-    overlay = Image.new("RGBA", image.size, (0, 0, 0, 0))
-    pixels = overlay.load()
-
+    # A single resized gradient is much faster than a Python per-pixel loop.
+    gradient = Image.new("RGBA", (1, 1200))
+    draw = ImageDraw.Draw(gradient)
     for y in range(1200):
-        alpha = int(10 + 105 * (y / 1200))
-        for x in range(1200):
-            pixels[x, y] = (4, 7, 17, alpha)
-
-    image = Image.alpha_composite(image, overlay)
-    draw = ImageDraw.Draw(image)
-
-    # One subtle emotional English word
-    font_path = MONTAGE_FONT
-
-    if not font_path.exists():
-        raise FileNotFoundError("فونت Montage پیدا نشد.")
-
-    word = str(emotional_word or "Memories").strip().upper()
-
-    size = 58
-    while size > 35:
-        font = ImageFont.truetype(str(font_path), size)
-        box = draw.textbbox((0, 0), word, font=font)
-
-        if box[2] - box[0] <= 1050:
-            break
-
-        size -= 2
-
-    draw.text(
-        (600, 1040),
-        word,
-        font=font,
-        fill=(232, 211, 174, 245),
-        anchor="mm",
-        stroke_width=1,
-        stroke_fill=(20, 18, 18, 120)
-    )
-
-    # Tiny professional blog signature
-    signature_font = ImageFont.truetype(
-        "/system/fonts/DroidSansMono.ttf",
-        15
-    )
-
-    draw.text(
-        (600, 1100),
-        "bia2lox.blogspot.com",
-        font=signature_font,
-        fill=(190, 164, 119, 205),
-        anchor="mm"
-    )
+        alpha = int(8 + 72 * (y / 1199))
+        draw.point((0, y), fill=(4, 7, 17, alpha))
+    gradient = gradient.resize((1200, 1200))
+    image = Image.alpha_composite(image, gradient)
 
     image.convert("RGB").save(
         output_path,
         "JPEG",
-        quality=94,
-        optimize=True
+        quality=91,
+        optimize=False,
+        progressive=True,
     )
 
     with Image.open(output_path) as check:
-        if check.size != (1200, 1200):
-            raise RuntimeError("ابعاد کاور صحیح نیست.")
-
-        if check.format != "JPEG":
-            raise RuntimeError("فرمت کاور JPEG نیست.")
-
-    print("COVER CREATED:", output_path)
-    print("WORD:", word)
-    print("SIZE: (1200, 1200)")
+        if check.size != (1200, 1200) or check.format != "JPEG":
+            raise RuntimeError("خروجی کاور معتبر نیست.")
 
     return str(output_path)
