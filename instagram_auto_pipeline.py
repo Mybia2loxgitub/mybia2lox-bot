@@ -284,14 +284,14 @@ def _is_instagram_rate_limit(detail: str) -> bool:
     """Recognize common yt-dlp/Python/HTML-escaped forms of Instagram HTTP 429."""
     value = html.unescape(str(detail or "")).lower()
     patterns = (
-        r"\\bhttp\\s*error\\s*429\\b",
-        r"\\bhttperror\\s*[:(]?\\s*429\\b",
-        r"\\bhttp\\s+429\\b",
-        r"\\bstatus(?:\\s+code)?\\s*[:=]?\\s*429\\b",
-        r"\\b429\\s*[:,-]?\\s*too\\s+many\\s+requests\\b",
-        r"\\btoo\\s+many\\s+requests\\b",
-        r"\\brate[- ]?limit(?:ed|ing)?\\b",
-        r"\\brequest limit exceeded\\b",
+        r"\bhttp\s*error\s*429\b",
+        r"\bhttperror\s*[:(]?\s*429\b",
+        r"\bhttp\s+429\b",
+        r"\bstatus(?:\s+code)?\s*[:=]?\s*429\b",
+        r"\b429\s*[:,-]?\s*too\s+many\s+requests\b",
+        r"\btoo\s+many\s+requests\b",
+        r"\brate[- ]?limit(?:ed|ing)?\b",
+        r"\brequest limit exceeded\b",
     )
     return any(re.search(pattern, value, re.I) for pattern in patterns)
 
