@@ -639,28 +639,44 @@ async def handle_instagram_auto_link(update, context) -> None:
     admin_id = os.getenv("ADMIN_USER_ID", "").strip()
     if not msg or not user or not admin_id or str(user.id) != admin_id:
         return
-    raw_text = msg.text or msg.caption or ""
-    match = INSTAGRAM_RE.search(raw_text)
+    # Accept either an Instagram URL or a video uploaded directly in Telegram.
+    media = getattr(msg, "video", None)
+    if media is None:
+        candidate = getattr(msg, "document", None)
+        if candidate is not None and str(getattr(candidate, "mime_type", "")).lower().startswith("video/"):
+            media = candidate
+    is_telegram_video = media is not None
 
-    # Telegram text links can hide the actual URL behind display text.
-    if not match:
-        entities = list(getattr(msg, "entities", None) or [])
-        entities += list(getattr(msg, "caption_entities", None) or [])
-        for entity in entities:
-            if getattr(entity, "type", None) == "text_link":
-                hidden_url = getattr(entity, "url", None) or ""
-                match = INSTAGRAM_RE.search(hidden_url)
-                if match:
-                    break
-    if not match:
-        return
-    url = match.group(0).rstrip(".,!?؛،)]}»")
-    if url.lower().startswith("http://"):
-        url = "https://" + url[7:]
-    try:
-        shortcode = _shortcode(url)
-    except ValueError as exc:
-        await msg.reply_text(str(exc)); return
+    if is_telegram_video:
+        unique_id = str(getattr(media, "file_unique_id", "") or "").strip()
+        if not unique_id:
+            await msg.reply_text("شناسه فایل ویدئویی تلگرام دریافت نشد؛ لطفاً فایل را دوباره بفرست.")
+            return
+        shortcode = "tg_" + hashlib.sha256(unique_id.encode("utf-8")).hexdigest()[:20]
+        url = "telegram://" + unique_id
+    else:
+        raw_text = msg.text or msg.caption or ""
+        match = INSTAGRAM_RE.search(raw_text)
+
+        # Telegram text links can hide the actual URL behind display text.
+        if not match:
+            entities = list(getattr(msg, "entities", None) or [])
+            entities += list(getattr(msg, "caption_entities", None) or [])
+            for entity in entities:
+                if getattr(entity, "type", None) == "text_link":
+                    hidden_url = getattr(entity, "url", None) or ""
+                    match = INSTAGRAM_RE.search(hidden_url)
+                    if match:
+                        break
+        if not match:
+            return
+        url = match.group(0).rstrip(".,!?؛،)]}»")
+        if url.lower().startswith("http://"):
+            url = "https://" + url[7:]
+        try:
+            shortcode = _shortcode(url)
+        except ValueError as exc:
+            await msg.reply_text(str(exc)); return
     with _db() as conn:
         old = conn.execute("SELECT status FROM jobs WHERE shortcode=?", (shortcode,)).fetchone()
     if old and old[0] == "published":
@@ -680,11 +696,46 @@ async def handle_instagram_auto_link(update, context) -> None:
             f"پس از پایان محدودیت (حدود {max(1, wait_seconds // 60)} دقیقه) خودکار بررسی می‌شود."
         )
         return
-    status_msg = await msg.reply_text("⏳ لینک دریافت شد؛ پردازش شروع شد...")
+    status_msg = await msg.reply_text(
+        "⏳ ویدئوی تلگرام دریافت شد؛ پردازش شروع شد..."
+        if is_telegram_video else "⏳ لینک دریافت شد؛ پردازش شروع شد..."
+    )
     job_dir = WORK_DIR / shortcode
     try:
         _status(shortcode, url, "processing")
-        video_path, metadata = await asyncio.to_thread(_download, url, job_dir)
+        if is_telegram_video:
+            filename = str(getattr(media, "file_name", "") or "telegram_video.mp4")
+            suffix = Path(filename).suffix.lower()
+            if suffix not in {".mp4", ".mov", ".m4v", ".webm", ".mkv", ".avi"}:
+                suffix = ".mp4"
+            video_path = job_dir / ("source_video" + suffix)
+            job_dir.mkdir(parents=True, exist_ok=True)
+            if not video_path.is_file() or video_path.stat().st_size < 1000:
+                file_size = int(getattr(media, "file_size", 0) or 0)
+                if file_size > 20 * 1024 * 1024:
+                    raise RuntimeError(
+                        "حجم ویدئو بیشتر از سقف دانلود ربات تلگرام (۲۰ مگابایت) است. "
+                        "ویدئو را با حجم کمتر یا به‌صورت فشرده‌شده بفرست."
+                    )
+                telegram_file = await context.bot.get_file(media.file_id)
+                await telegram_file.download_to_drive(custom_path=str(video_path))
+            if not video_path.is_file() or video_path.stat().st_size < 1000:
+                raise RuntimeError("دریافت فایل ویدئویی تلگرام کامل نشد.")
+            metadata = {"track": "", "artist": "", "title": filename, "source": "telegram_upload"}
+        elif url.startswith("telegram://"):
+            # Retry a previously uploaded Telegram video from its durable local job folder.
+            candidates = sorted(job_dir.glob("source_video.*"))
+            if not candidates:
+                raise RuntimeError("فایل ویدئوی تلگرام برای تلاش مجدد پیدا نشد؛ لطفاً همان ویدئو را دوباره ارسال کن.")
+            video_path = candidates[0]
+            metadata_path = job_dir / "metadata.json"
+            metadata = json.loads(metadata_path.read_text(encoding="utf-8")) if metadata_path.is_file() else {"track": "", "artist": "", "source": "telegram_upload"}
+        else:
+            video_path, metadata = await asyncio.to_thread(_download, url, job_dir)
+        if is_telegram_video:
+            (job_dir / "metadata.json").write_text(
+                json.dumps(metadata, ensure_ascii=False), encoding="utf-8"
+            )
         audio_path = job_dir / "audio.wav"
         await status_msg.edit_text("🎧 کلیپ دریافت شد؛ استخراج صدا...")
         await asyncio.to_thread(_extract_audio, video_path, audio_path)
