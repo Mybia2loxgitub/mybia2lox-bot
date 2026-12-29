@@ -170,13 +170,13 @@ def _groq_fast_transcribe(audio_path: Path) -> str:
 def _has_usable_persian_lyrics(text: str) -> bool:
     """Reject empty ASR labels such as 'موسیقی' without rejecting short real lyrics."""
     value = str(text or "").strip()
-    normalized = re.sub(r"[\\W_]+", "", value, flags=re.UNICODE)
-    normalized = normalized.replace("\\u200c", "").casefold()
+    normalized = re.sub(r"[\W_]+", "", value, flags=re.UNICODE)
+    normalized = normalized.replace("\u200c", "").casefold()
     placeholders = {
         "موسیقی", "متنترانه", "متنآهنگ", "ناموجود",
         "متنترانهدر‌دسترسنیست", "متنترانههنوزتأییدنشدهاست",
     }
-    return bool(value and normalized not in placeholders and re.search(r"[\\u0600-\\u06FF]", value))
+    return bool(value and normalized not in placeholders and re.search(r"[\u0600-\u06FF]", value))
 
 
 def _whisper_medium_transcribe(audio_path: Path) -> str:
@@ -188,7 +188,7 @@ def _whisper_medium_transcribe(audio_path: Path) -> str:
     if groq_cache.is_file() and groq_cache.stat().st_size:
         lyrics = groq_cache.read_text(encoding="utf-8", errors="replace").strip()
         if _has_usable_persian_lyrics(lyrics):
-            (audio_path.parent / "lyrics.txt").write_text(lyrics + "\\n", encoding="utf-8")
+            (audio_path.parent / "lyrics.txt").write_text(lyrics + "\n", encoding="utf-8")
             return lyrics
         LOG.warning("Ignoring unusable cached Groq transcript for %s", audio_path.parent.name)
 
@@ -214,8 +214,8 @@ def _whisper_medium_transcribe(audio_path: Path) -> str:
                 ).strip()
             if not _has_usable_persian_lyrics(lyrics):
                 raise RuntimeError("مدل‌های تشخیص گفتار متن ترانه فارسی قابل‌استفاده‌ای استخراج نکردند؛ برچسب‌هایی مانند «موسیقی» به‌عنوان متن پذیرفته نمی‌شوند.")
-            groq_cache.write_text(lyrics + "\\n", encoding="utf-8")
-            (audio_path.parent / "lyrics.txt").write_text(lyrics + "\\n", encoding="utf-8")
+            groq_cache.write_text(lyrics + "\n", encoding="utf-8")
+            (audio_path.parent / "lyrics.txt").write_text(lyrics + "\n", encoding="utf-8")
             return lyrics
         except Exception as exc:
             LOG.exception("Fast Groq Turbo ASR failed")
@@ -228,7 +228,7 @@ def _whisper_medium_transcribe(audio_path: Path) -> str:
     if cached.is_file() and cached.stat().st_size:
         lyrics = cached.read_text(encoding="utf-8", errors="replace").strip()
         if _has_usable_persian_lyrics(lyrics):
-            (audio_path.parent / "lyrics.txt").write_text(lyrics + "\\n", encoding="utf-8")
+            (audio_path.parent / "lyrics.txt").write_text(lyrics + "\n", encoding="utf-8")
             return lyrics
         LOG.warning("Ignoring unusable cached local transcript for %s", audio_path.parent.name)
 
