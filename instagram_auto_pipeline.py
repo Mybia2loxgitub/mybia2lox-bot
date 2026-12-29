@@ -559,12 +559,6 @@ async def retry_queued_instagram_jobs(context) -> None:
 
     now = int(time.time())
     cooldown_until = _global_cooldown_until()
-    if cooldown_until > now:
-        LOG.info(
-            "Instagram queue paused by shared rate-limit cooldown for %ss",
-            cooldown_until - now,
-        )
-        return
     try:
         with _db() as conn:
             # Recover jobs left mid-flight after an interrupted process.
@@ -588,6 +582,9 @@ async def retry_queued_instagram_jobs(context) -> None:
 
         processed = 0
         for shortcode, url, attempts, updated_at, next_retry_at in rows:
+            # Instagram 429 cooldown must not pause independent Telegram uploads.
+            if not str(url).startswith("telegram://") and cooldown_until > now:
+                continue
             # Honor explicit 429 cooldown first; otherwise retain normal queue backoff.
             if int(next_retry_at or 0) > now:
                 continue
@@ -695,7 +692,7 @@ async def handle_instagram_auto_link(update, context) -> None:
         await msg.reply_text("این لینک در حال پردازش است یا آماده انتشار شده؛ برای جلوگیری از پردازش تکراری، دوباره شروع نشد.")
         return
     cooldown_until = _global_cooldown_until()
-    if cooldown_until > int(time.time()):
+    if not is_telegram_video and cooldown_until > int(time.time()):
         wait_seconds = cooldown_until - int(time.time())
         _status(shortcode, url, "queued", "Instagram global HTTP 429 cooldown", wait_seconds)
         await msg.reply_text(
