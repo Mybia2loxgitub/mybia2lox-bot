@@ -167,17 +167,30 @@ def _groq_fast_transcribe(audio_path: Path) -> str:
     return merge_overlapping_text(parts)
 
 
+def _has_usable_persian_lyrics(text: str) -> bool:
+    """Reject empty ASR labels such as 'موسیقی' without rejecting short real lyrics."""
+    value = str(text or "").strip()
+    normalized = re.sub(r"[\\W_]+", "", value, flags=re.UNICODE)
+    normalized = normalized.replace("\\u200c", "").casefold()
+    placeholders = {
+        "موسیقی", "متنترانه", "متنآهنگ", "ناموجود",
+        "متنترانهدر‌دسترسنیست", "متنترانههنوزتأییدنشدهاست",
+    }
+    return bool(value and normalized not in placeholders and re.search(r"[\\u0600-\\u06FF]", value))
+
+
 def _whisper_medium_transcribe(audio_path: Path) -> str:
-    """Prefer fast cloud ASR when configured; keep local Medium as a fallback."""
+    """Prefer fast cloud ASR; retry bad Turbo labels with the full Whisper model."""
     if not audio_path.is_file():
         raise RuntimeError(f"فایل صوتی پیدا نشد: {audio_path}")
 
     groq_cache = audio_path.parent / "lyrics_groq.txt"
     if groq_cache.is_file() and groq_cache.stat().st_size:
         lyrics = groq_cache.read_text(encoding="utf-8", errors="replace").strip()
-        if lyrics:
-            (audio_path.parent / "lyrics.txt").write_text(lyrics + "\n", encoding="utf-8")
+        if _has_usable_persian_lyrics(lyrics):
+            (audio_path.parent / "lyrics.txt").write_text(lyrics + "\\n", encoding="utf-8")
             return lyrics
+        LOG.warning("Ignoring unusable cached Groq transcript for %s", audio_path.parent.name)
 
     # Groq is tried first by default to avoid waiting for the slow CPU-only
     # Whisper Medium model on Android/Termux. Set INSTAGRAM_ASR_PROVIDER=local
@@ -191,10 +204,18 @@ def _whisper_medium_transcribe(audio_path: Path) -> str:
             )
         try:
             lyrics = _groq_fast_transcribe(audio_path).strip()
-            if not lyrics:
-                raise RuntimeError("Groq متن قابل‌استفاده‌ای برنگرداند.")
-            groq_cache.write_text(lyrics + "\n", encoding="utf-8")
-            (audio_path.parent / "lyrics.txt").write_text(lyrics + "\n", encoding="utf-8")
+            if not _has_usable_persian_lyrics(lyrics):
+                LOG.warning("Turbo ASR returned a label/empty transcript; retrying full Whisper model for %s", audio_path.parent.name)
+                from media_transcription import groq_transcribe_audio
+                lyrics = groq_transcribe_audio(
+                    audio_path,
+                    prompt="صدای خوانندگی و ترانه فارسی است. تمام کلمات خوانده‌شده را دقیق و کامل بنویس؛ اگر فقط موسیقی بی‌کلام است متن نساز.",
+                    model_override="whisper-large-v3",
+                ).strip()
+            if not _has_usable_persian_lyrics(lyrics):
+                raise RuntimeError("مدل‌های تشخیص گفتار متن ترانه فارسی قابل‌استفاده‌ای استخراج نکردند؛ برچسب‌هایی مانند «موسیقی» به‌عنوان متن پذیرفته نمی‌شوند.")
+            groq_cache.write_text(lyrics + "\\n", encoding="utf-8")
+            (audio_path.parent / "lyrics.txt").write_text(lyrics + "\\n", encoding="utf-8")
             return lyrics
         except Exception as exc:
             LOG.exception("Fast Groq Turbo ASR failed")
@@ -206,9 +227,10 @@ def _whisper_medium_transcribe(audio_path: Path) -> str:
     cached = audio_path.parent / "lyrics_whisper_medium.txt"
     if cached.is_file() and cached.stat().st_size:
         lyrics = cached.read_text(encoding="utf-8", errors="replace").strip()
-        if lyrics:
-            (audio_path.parent / "lyrics.txt").write_text(lyrics + "\n", encoding="utf-8")
+        if _has_usable_persian_lyrics(lyrics):
+            (audio_path.parent / "lyrics.txt").write_text(lyrics + "\\n", encoding="utf-8")
             return lyrics
+        LOG.warning("Ignoring unusable cached local transcript for %s", audio_path.parent.name)
 
     whisper = Path.home() / "whisper.cpp" / "build" / "bin" / "whisper-cli"
     model = Path.home() / "whisper.cpp" / "models" / "ggml-medium.bin"
@@ -929,12 +951,24 @@ async def handle_instagram_metadata_reply(update, context) -> None:
 
     shortcode = str(pending.get("shortcode") or pending_path.parent.name)
     source_url = str(pending.get("url") or "")
+    lyrics = str(pending.get("lyrics") or "").strip()
+    if not _has_usable_persian_lyrics(lyrics):
+        audio_path = pending_path.parent / "audio.wav"
+        if not audio_path.is_file():
+            raise ApplicationHandlerStop
+        await msg.reply_text("متن ذخیره‌شده فقط برچسب موسیقی بود؛ متن ترانه را دوباره از فایل صوتی استخراج می‌کنم...")
+        lyrics = await asyncio.to_thread(_whisper_medium_transcribe, audio_path)
+        if not _has_usable_persian_lyrics(lyrics):
+            await msg.reply_text("استخراج دوباره هم متن ترانه معتبری نداد؛ اطلاعات و فایل صوتی محفوظ مانده‌اند.")
+            raise ApplicationHandlerStop
+        pending["lyrics"] = lyrics
+        pending_path.write_text(json.dumps(pending, ensure_ascii=False), encoding="utf-8")
     title = f"دانلود آهنگ {song} از {artist}" if artist else f"دانلود آهنگ {song}"
     try:
         from wordpress_api import publish_wordpress_post
         post_url = await asyncio.to_thread(
             publish_wordpress_post,
-            title, source_url, artist, str(pending.get("lyrics") or ""),
+            title, source_url, artist, lyrics,
             str(pending.get("preview_url") or ""),
             str(pending.get("cover_url") or ""),
             shortcode,
