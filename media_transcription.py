@@ -729,29 +729,30 @@ async def transcribe_media(msg, context):
         corrected_path = None
         final_text = preferred_text
 
-        try:
-            corrected = await asyncio.to_thread(
-                correct_persian_text,
-                preferred_text,
-                comparison_text
-            )
+        # Do not spend an extra LLM request rewriting a clean single ASR result.
+        # Run conservative correction only when an independent second transcript
+        # exists, so the model has evidence to compare instead of guessing.
+        if comparison_text.strip():
+            try:
+                corrected = await asyncio.to_thread(
+                    correct_persian_text,
+                    preferred_text,
+                    comparison_text
+                )
 
-            if not corrected.strip():
-                raise RuntimeError("متن اصلاح‌شده خالی است.")
+                if not corrected.strip():
+                    raise RuntimeError("متن اصلاح‌شده خالی است.")
 
-            corrected_path = save_dir / "transcript_corrected.txt"
+                corrected_path = save_dir / "transcript_corrected.txt"
+                corrected_path.write_text(corrected, encoding="utf-8")
+                final_text = corrected
+                ai_success = True
 
-            corrected_path.write_text(
-                corrected,
-                encoding="utf-8"
-            )
-
-            final_text = corrected
-            ai_success = True
-
-        except Exception:
-            log.exception("Groq correction failed")
-            final_text = preferred_text
+            except Exception:
+                log.exception("Groq correction failed; retaining primary ASR transcript")
+                final_text = preferred_text
+        else:
+            log.info("No independent second transcript; skipped generative correction to preserve ASR wording.")
 
         await status.edit_text(
             "✅ پردازش فایل تمام شد.\n"
