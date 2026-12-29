@@ -710,7 +710,7 @@ async def handle_instagram_auto_link(update, context) -> None:
     job_dir = WORK_DIR / shortcode
     try:
         _status(shortcode, url, "processing")
-        if is_telegram_video:
+        if media is not None:
             filename = str(getattr(media, "file_name", "") or "telegram_video.mp4")
             suffix = Path(filename).suffix.lower()
             if suffix not in {".mp4", ".mov", ".m4v", ".webm", ".mkv", ".avi"}:
@@ -739,7 +739,7 @@ async def handle_instagram_auto_link(update, context) -> None:
             metadata = json.loads(metadata_path.read_text(encoding="utf-8")) if metadata_path.is_file() else {"track": "", "artist": "", "source": "telegram_upload"}
         else:
             video_path, metadata = await asyncio.to_thread(_download, url, job_dir)
-        if is_telegram_video:
+        if media is not None:
             (job_dir / "metadata.json").write_text(
                 json.dumps(metadata, ensure_ascii=False), encoding="utf-8"
             )
