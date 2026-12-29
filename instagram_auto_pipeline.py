@@ -41,6 +41,7 @@ def _db():
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA busy_timeout=30000")
     conn.execute("CREATE TABLE IF NOT EXISTS jobs (shortcode TEXT PRIMARY KEY, url TEXT NOT NULL, status TEXT NOT NULL, detail TEXT DEFAULT '', attempts INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, next_retry_at INTEGER NOT NULL DEFAULT 0)")
+    conn.execute("CREATE TABLE IF NOT EXISTS pipeline_settings (key TEXT PRIMARY KEY, value INTEGER NOT NULL DEFAULT 0)")
     # Safe in-place migrations; existing queued/published jobs are preserved.
     cols = {r[1] for r in conn.execute("PRAGMA table_info(jobs)")}
     if "attempts" not in cols:
@@ -48,6 +49,29 @@ def _db():
     if "next_retry_at" not in cols:
         conn.execute("ALTER TABLE jobs ADD COLUMN next_retry_at INTEGER NOT NULL DEFAULT 0")
     return conn
+
+
+def _global_cooldown_until() -> int:
+    """Return the shared Instagram cooldown timestamp for all queued links."""
+    try:
+        with _db() as conn:
+            row = conn.execute(
+                "SELECT value FROM pipeline_settings WHERE key='instagram_cooldown_until'"
+            ).fetchone()
+        return int(row[0]) if row else 0
+    except Exception:
+        LOG.exception("Could not read Instagram global cooldown")
+        return 0
+
+
+def _set_global_cooldown(until: int) -> None:
+    """Persist the longest active cooldown so separate links cannot hammer Instagram."""
+    with _db() as conn:
+        conn.execute(
+            "INSERT INTO pipeline_settings(key,value) VALUES('instagram_cooldown_until',?) "
+            "ON CONFLICT(key) DO UPDATE SET value=MAX(value,excluded.value)",
+            (int(until),),
+        )
 
 
 def _shortcode(url: str) -> str:
@@ -230,8 +254,8 @@ def _yt_dlp_base() -> list[str]:
 
     args = command + [
         "--no-warnings", "--no-playlist", "--no-progress",
-        "--socket-timeout", "90", "--retries", "2",
-        "--fragment-retries", "2", "--extractor-retries", "2",
+        "--socket-timeout", "90", "--retries", "1",
+        "--fragment-retries", "1", "--extractor-retries", "1",
         "--retry-sleep", "http:exp=1:20:2",
         "--retry-sleep", "extractor:exp=1:15:2",
         "--sleep-requests", "2", "--sleep-interval", "3",
@@ -302,10 +326,19 @@ def _run_ytdlp(base: list[str], arguments: list[str], timeout: int) -> str:
         except Exception as exc:
             last_error = exc
             detail = str(exc).lower()
-            if "http error 429" in detail or "too many requests" in detail:
+            if (
+                "http error 429" in detail
+                or "http 429" in detail
+                or "status code 429" in detail
+                or "too many requests" in detail
+                or "rate-limit" in detail
+                or "rate limit" in detail
+            ):
                 retry_after = _retry_after_from_error(str(exc))
+                _set_global_cooldown(int(time.time()) + retry_after)
                 LOG.warning(
-                    "Instagram rate limit (HTTP 429); deferring persistent job for %ss: %s",
+                    "Instagram rate limit (HTTP 429); global cooldown=%ss; "
+                    "all Instagram jobs are deferred: %s",
                     retry_after, str(exc)[-500:],
                 )
                 raise InstagramRateLimitError(retry_after, str(exc)) from exc
@@ -433,10 +466,19 @@ def _status(
         ).fetchone()
         attempts = int(row[0] or 0) if row else 0
         next_retry_at = 0
-        if status == "queued" and retry_after_seconds:
-            # 15m, 30m, 1h, 2h, 4h, then cap at 6h for repeated 429s.
-            exponential = min(900 * (2 ** min(max(attempts - 1, 0), 4)), 21600)
-            next_retry_at = now + max(int(retry_after_seconds), exponential)
+        if status == "queued":
+            if retry_after_seconds:
+                # 15m, 30m, 1h, 2h, 4h, then cap at 6h for repeated 429s.
+                exponential = min(900 * (2 ** min(max(attempts - 1, 0), 4)), 21600)
+                next_retry_at = now + max(int(retry_after_seconds), exponential)
+            try:
+                cooldown = conn.execute(
+                    "SELECT value FROM pipeline_settings WHERE key='instagram_cooldown_until'"
+                ).fetchone()
+                if cooldown:
+                    next_retry_at = max(next_retry_at, int(cooldown[0]))
+            except sqlite3.Error:
+                LOG.exception("Could not apply global Instagram cooldown to queued job")
         conn.execute(
             "INSERT INTO jobs(shortcode,url,status,detail,attempts,created_at,updated_at,next_retry_at) "
             "VALUES(?,?,?,?,1,?,?,?) "
@@ -500,6 +542,13 @@ async def retry_queued_instagram_jobs(context) -> None:
         return
 
     now = int(time.time())
+    cooldown_until = _global_cooldown_until()
+    if cooldown_until > now:
+        LOG.info(
+            "Instagram queue paused by shared rate-limit cooldown for %ss",
+            cooldown_until - now,
+        )
+        return
     try:
         with _db() as conn:
             # Recover jobs left mid-flight after an interrupted process.
@@ -600,6 +649,18 @@ async def handle_instagram_auto_link(update, context) -> None:
         old = conn.execute("SELECT status FROM jobs WHERE shortcode=?", (shortcode,)).fetchone()
     if old and old[0] == "published":
         await msg.reply_text("این لینک قبلاً منتشر شده؛ برای جلوگیری از پست تکراری رد شد."); return
+    if old and old[0] in {"processing", "retrying", "awaiting_metadata"}:
+        await msg.reply_text("این لینک در حال پردازش است یا آماده انتشار شده؛ برای جلوگیری از پردازش تکراری، دوباره شروع نشد.")
+        return
+    cooldown_until = _global_cooldown_until()
+    if cooldown_until > int(time.time()):
+        wait_seconds = cooldown_until - int(time.time())
+        _status(shortcode, url, "queued", "Instagram global HTTP 429 cooldown", wait_seconds)
+        await msg.reply_text(
+            "⏸ اینستاگرام فعلاً محدودیت درخواست دارد. لینک در صف دائمی ذخیره شد و "
+            f"پس از پایان محدودیت (حدود {max(1, wait_seconds // 60)} دقیقه) خودکار بررسی می‌شود."
+        )
+        return
     status_msg = await msg.reply_text("⏳ لینک دریافت شد؛ پردازش شروع شد...")
     job_dir = WORK_DIR / shortcode
     try:
@@ -721,8 +782,6 @@ async def handle_instagram_auto_link(update, context) -> None:
 
         if not preview_url:
             raise RuntimeError("آپلود پیش‌نمایش در وردپرس آدرس برنگرداند.")
-        if not preview_url:
-            raise RuntimeError("آپلود پیش‌نمایش در وردپرس آدرس برنگرداند.")
 
         # Persist prepared assets and wait for the administrator's final names.
         pending = {
@@ -746,6 +805,8 @@ async def handle_instagram_auto_link(update, context) -> None:
     except Exception as exc:
         LOG.exception("Instagram pipeline failed for %s", shortcode)
         retry_after = exc.retry_after if isinstance(exc, InstagramRateLimitError) else 0
+        if retry_after:
+            _set_global_cooldown(int(time.time()) + retry_after)
         _status(shortcode, url, "queued", str(exc), retry_after_seconds=retry_after)
         if isinstance(exc, InstagramRateLimitError):
             wait_minutes = max(1, retry_after // 60)
