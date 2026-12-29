@@ -167,6 +167,19 @@ def publish_wordpress_post(
             return found[0]["link"]
 
     lyrics = str(lyrics or "").replace("\r\n", "\n").replace("\r", "\n").strip()
+    lyric_lines = [line.strip() for line in lyrics.splitlines() if line.strip()]
+    placeholder_lines = {
+        "موسیقی", "متن ترانه", "متن آهنگ", "ناموجود",
+        "متن ترانه در دسترس نیست", "متن ترانه هنوز تأیید نشده است",
+    }
+    while lyric_lines and lyric_lines[0].casefold() in placeholder_lines:
+        lyric_lines.pop(0)
+    while lyric_lines and lyric_lines[-1].casefold() in placeholder_lines:
+        lyric_lines.pop()
+    lyrics = "\n".join(lyric_lines).strip()
+    lyrics = re.sub(r"^(?:موسیقی)\s+", "", lyrics).strip()
+    lyrics = re.sub(r"\s+(?:موسیقی)$", "", lyrics).strip()
+    lyric_words = re.findall(r"[\u0600-\u06FF]+", lyrics)
     normalized_lyrics = re.sub(r"[\W_]+", "", lyrics, flags=re.UNICODE)
     normalized_lyrics = normalized_lyrics.replace("\u200c", "").casefold()
     placeholder_lyrics = {
@@ -177,6 +190,9 @@ def publish_wordpress_post(
         not lyrics
         or normalized_lyrics in placeholder_lyrics
         or not re.search(r"[\u0600-\u06FF]", lyrics)
+        or len(lyric_words) < 2
+        or len(set(lyric_words)) < 2
+        or sum(map(len, lyric_words)) < 8
     ):
         raise ValueError(
             "متن ترانه خالی یا نامعتبر است؛ پست سایت بدون متن فارسی منتشر نمی‌شود."

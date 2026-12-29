@@ -167,16 +167,38 @@ def _groq_fast_transcribe(audio_path: Path) -> str:
     return merge_overlapping_text(parts)
 
 
+def _clean_asr_lyrics(text: str) -> str:
+    """Remove standalone ASR labels accidentally wrapped around a transcript."""
+    labels = {
+        "موسیقی", "متن ترانه", "متن آهنگ", "ناموجود",
+        "متن ترانه در دسترس نیست", "متن ترانه هنوز تأیید نشده است",
+    }
+    lines = [line.strip() for line in str(text or "").replace("\r", "\n").split("\n") if line.strip()]
+    while lines and lines[0].casefold() in labels:
+        lines.pop(0)
+    while lines and lines[-1].casefold() in labels:
+        lines.pop()
+    value = " ".join(lines).strip()
+    value = re.sub(r"^(?:موسیقی)\s+", "", value).strip()
+    value = re.sub(r"\s+(?:موسیقی)$", "", value).strip()
+    return value
+
+
 def _has_usable_persian_lyrics(text: str) -> bool:
-    """Reject empty ASR labels such as 'موسیقی' without rejecting short real lyrics."""
-    value = str(text or "").strip()
+    """Reject music-only labels and fragments while preserving concise real lyrics."""
+    value = _clean_asr_lyrics(text)
+    if not value or not re.search(r"[\u0600-\u06FF]", value):
+        return False
     normalized = re.sub(r"[\W_]+", "", value, flags=re.UNICODE)
     normalized = normalized.replace("\u200c", "").casefold()
     placeholders = {
         "موسیقی", "متنترانه", "متنآهنگ", "ناموجود",
         "متنترانهدر‌دسترسنیست", "متنترانههنوزتأییدنشدهاست",
     }
-    return bool(value and normalized not in placeholders and re.search(r"[\u0600-\u06FF]", value))
+    if normalized in placeholders:
+        return False
+    words = re.findall(r"[\u0600-\u06FF]+", value)
+    return len(words) >= 2 and len(set(words)) >= 2 and sum(map(len, words)) >= 8
 
 
 def _whisper_medium_transcribe(audio_path: Path) -> str:
@@ -186,7 +208,7 @@ def _whisper_medium_transcribe(audio_path: Path) -> str:
 
     groq_cache = audio_path.parent / "lyrics_groq.txt"
     if groq_cache.is_file() and groq_cache.stat().st_size:
-        lyrics = groq_cache.read_text(encoding="utf-8", errors="replace").strip()
+        lyrics = _clean_asr_lyrics(groq_cache.read_text(encoding="utf-8", errors="replace"))
         if _has_usable_persian_lyrics(lyrics):
             (audio_path.parent / "lyrics.txt").write_text(lyrics + "\n", encoding="utf-8")
             return lyrics
@@ -203,7 +225,7 @@ def _whisper_medium_transcribe(audio_path: Path) -> str:
                 "برای جلوگیری از انتظار طولانی، مدل سنگین محلی خودکار اجرا نشد."
             )
         try:
-            lyrics = _groq_fast_transcribe(audio_path).strip()
+            lyrics = _clean_asr_lyrics(_groq_fast_transcribe(audio_path))
             if not _has_usable_persian_lyrics(lyrics):
                 LOG.warning("Turbo ASR returned a label/empty transcript; retrying full Whisper model for %s", audio_path.parent.name)
                 from media_transcription import groq_transcribe_audio
@@ -212,6 +234,7 @@ def _whisper_medium_transcribe(audio_path: Path) -> str:
                     prompt="صدای خوانندگی و ترانه فارسی است. تمام کلمات خوانده‌شده را دقیق و کامل بنویس؛ اگر فقط موسیقی بی‌کلام است متن نساز.",
                     model_override="whisper-large-v3",
                 ).strip()
+            lyrics = _clean_asr_lyrics(lyrics)
             if not _has_usable_persian_lyrics(lyrics):
                 raise RuntimeError("مدل‌های تشخیص گفتار متن ترانه فارسی قابل‌استفاده‌ای استخراج نکردند؛ برچسب‌هایی مانند «موسیقی» به‌عنوان متن پذیرفته نمی‌شوند.")
             groq_cache.write_text(lyrics + "\n", encoding="utf-8")
@@ -226,7 +249,7 @@ def _whisper_medium_transcribe(audio_path: Path) -> str:
 
     cached = audio_path.parent / "lyrics_whisper_medium.txt"
     if cached.is_file() and cached.stat().st_size:
-        lyrics = cached.read_text(encoding="utf-8", errors="replace").strip()
+        lyrics = _clean_asr_lyrics(cached.read_text(encoding="utf-8", errors="replace"))
         if _has_usable_persian_lyrics(lyrics):
             (audio_path.parent / "lyrics.txt").write_text(lyrics + "\n", encoding="utf-8")
             return lyrics
@@ -251,7 +274,7 @@ def _whisper_medium_transcribe(audio_path: Path) -> str:
         return _groq_fallback_transcribe(audio_path, str(exc))
     if not output_txt.is_file():
         return _groq_fallback_transcribe(audio_path, "فایل متن خروجی Whisper ساخته نشد.")
-    lyrics = output_txt.read_text(encoding="utf-8", errors="replace").strip()
+    lyrics = _clean_asr_lyrics(output_txt.read_text(encoding="utf-8", errors="replace"))
     if not lyrics:
         return _groq_fallback_transcribe(audio_path, "Whisper متن قابل‌استفاده‌ای استخراج نکرد.")
     (audio_path.parent / "lyrics.txt").write_text(lyrics + "\n", encoding="utf-8")
@@ -792,35 +815,42 @@ async def handle_instagram_auto_link(update, context) -> None:
             )
         await status_msg.edit_text("📝 در حال استخراج متن ترانه فارسی...")
         lyrics = await asyncio.to_thread(_whisper_medium_transcribe, audio_path)
+        lyrics = _clean_asr_lyrics(lyrics)
+        if not _has_usable_persian_lyrics(lyrics):
+            raise RuntimeError("متن ترانه معتبر استخراج نشد؛ فایل محفوظ ماند و پست ناقص ساخته نمی‌شود.")
         title = f"دانلود آهنگ {song} از {artist}" if artist else f"دانلود آهنگ {song}"
         category = "موسیقی"
         preview_path = job_dir / "preview_30s.mp3"
-        await asyncio.to_thread(_make_preview, video_path, preview_path)
-        await status_msg.edit_text("🖼 در حال ساخت کاور و بارگذاری فایل‌ها...")
+        await status_msg.edit_text("🖼 ساخت کاور و پیش‌نمایش به‌صورت هم‌زمان...")
         from cloudflare_cover import generate_song_cover
         from wordpress_api import (
             publish_wordpress_post, upload_preview_to_wordpress,
             upload_cover_details_to_wordpress,
         )
+
         cover_path = job_dir / "cover.jpg"
-        if not cover_path.is_file():
-            try:
-                made = await asyncio.to_thread(generate_song_cover, title, lyrics, category)
-                if made and Path(made).is_file():
-                    shutil.copy2(made, cover_path)
-                else:
-                    raise RuntimeError("کاور آنلاین آماده نشد")
-            except Exception as err:
-                LOG.warning("استفاده از کاور محلی برای %s: %s", shortcode, err)
-                await asyncio.to_thread(_local_cover, cover_path)
+        async def make_cover_asset():
+            if cover_path.is_file() and cover_path.stat().st_size > 1000:
+                return str(cover_path)
+            made = await asyncio.to_thread(generate_song_cover, title, lyrics, category)
+            if not made or not Path(made).is_file():
+                raise RuntimeError("کاور آنلاین آماده نشد")
+            shutil.copy2(made, cover_path)
+            return str(cover_path)
+
+        preview_result, cover_result = await asyncio.gather(
+            asyncio.to_thread(_make_preview, video_path, preview_path),
+            make_cover_asset(),
+            return_exceptions=True,
+        )
+        if isinstance(preview_result, Exception):
+            raise preview_result
+        if isinstance(cover_result, Exception):
+            LOG.warning("استفاده از کاور محلی برای %s: %s", shortcode, cover_result)
+            await asyncio.to_thread(_local_cover, cover_path)
 
         preview_cache = job_dir / "preview_url.txt"
-        preview_url = preview_cache.read_text().strip() if preview_cache.is_file() else ""
-        if not preview_url:
-            preview_url = await asyncio.to_thread(upload_preview_to_wordpress, str(preview_path))
-            if preview_url:
-                preview_cache.write_text(preview_url)
-
+        preview_url = preview_cache.read_text(encoding="utf-8").strip() if preview_cache.is_file() else ""
         cover_cache = job_dir / "cover_media.json"
         cover_data = {}
         if cover_cache.is_file():
@@ -830,25 +860,35 @@ async def handle_instagram_auto_link(update, context) -> None:
                 cover_data = {}
         cover_url = str(cover_data.get("url") or "").strip()
         cover_media_id = int(cover_data.get("id") or 0)
-        if not cover_url:
+
+        async def upload_preview_asset():
+            if preview_url:
+                return preview_url
+            result = await asyncio.to_thread(upload_preview_to_wordpress, str(preview_path))
+            if result:
+                preview_cache.write_text(result, encoding="utf-8")
+            return result
+
+        async def upload_cover_asset():
+            if cover_url:
+                return {"url": cover_url, "id": cover_media_id}
             try:
-                cover_data = await asyncio.to_thread(
-                    upload_cover_details_to_wordpress, str(cover_path)
-                )
-                cover_url = str(cover_data.get("url") or "").strip()
-                cover_media_id = int(cover_data.get("id") or 0)
-                if cover_url:
+                result = await asyncio.to_thread(upload_cover_details_to_wordpress, str(cover_path))
+                if result and result.get("url"):
                     cover_cache.write_text(
-                        json.dumps(
-                            {"url": cover_url, "id": cover_media_id},
-                            ensure_ascii=False
-                        ),
-                        encoding="utf-8"
+                        json.dumps(result, ensure_ascii=False), encoding="utf-8"
                     )
+                    return result
             except Exception as err:
                 LOG.warning("آپلود کاور ناموفق؛ انتشار بدون کاور: %s", err)
-                cover_url, cover_media_id = "", 0
+            return {"url": "", "id": 0}
 
+        preview_url, cover_data = await asyncio.gather(
+            upload_preview_asset(),
+            upload_cover_asset(),
+        )
+        cover_url = str(cover_data.get("url") or "").strip()
+        cover_media_id = int(cover_data.get("id") or 0)
         if not preview_url:
             raise RuntimeError("آپلود پیش‌نمایش در وردپرس آدرس برنگرداند.")
 

@@ -106,8 +106,23 @@ def merge_overlapping_text(parts):
 
 
 def looks_suspicious(text):
-    """رد متن خالی، برچسب‌های جایگزین و خروجی تکراری؛ نه ترانه‌های کوتاه واقعی."""
+    """Reject ASR labels and empty/repeated output while allowing short real lyrics."""
     value = str(text or "").strip()
+    if not value:
+        return True
+
+    labels = {
+        "موسیقی", "متن ترانه", "متن آهنگ", "ناموجود",
+        "متن ترانه در دسترس نیست", "متن ترانه هنوز تأیید نشده است",
+    }
+    lines = [line.strip() for line in value.splitlines() if line.strip()]
+    while lines and lines[0].casefold() in labels:
+        lines.pop(0)
+    while lines and lines[-1].casefold() in labels:
+        lines.pop()
+    value = " ".join(lines).strip()
+    value = re.sub(r"^(?:موسیقی)\s+", "", value).strip()
+    value = re.sub(r"\s+(?:موسیقی)$", "", value).strip()
     if not value:
         return True
 
@@ -120,10 +135,11 @@ def looks_suspicious(text):
     if normalized in placeholders:
         return True
 
-    words = value.split()
+    words = re.findall(r"[\u0600-\u06FF]+", value)
+    if len(words) < 2 or len(set(words)) < 2 or sum(map(len, words)) < 8:
+        return True
     if len(set(words)) == 1 and len(words) > 5:
         return True
-
     return False
 
 
