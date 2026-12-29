@@ -528,6 +528,8 @@ class _RetryMessage:
         self.chat_id = int(user_id)
         self.message_id = message.message_id
         self._bot = None
+        # Internal marker: this message is created only by the retry scheduler.
+        self._instagram_retry_claim = True
 
     async def reply_text(self, text, **kwargs):
         sent = await self._bot.send_message(chat_id=self.chat_id, text=text, **kwargs)
@@ -649,7 +651,10 @@ async def handle_instagram_auto_link(update, context) -> None:
         old = conn.execute("SELECT status FROM jobs WHERE shortcode=?", (shortcode,)).fetchone()
     if old and old[0] == "published":
         await msg.reply_text("این لینک قبلاً منتشر شده؛ برای جلوگیری از پست تکراری رد شد."); return
-    if old and old[0] in {"processing", "retrying", "awaiting_metadata"}:
+    if old and (
+        old[0] in {"processing", "awaiting_metadata"}
+        or (old[0] == "retrying" and not getattr(msg, "_instagram_retry_claim", False))
+    ):
         await msg.reply_text("این لینک در حال پردازش است یا آماده انتشار شده؛ برای جلوگیری از پردازش تکراری، دوباره شروع نشد.")
         return
     cooldown_until = _global_cooldown_until()
