@@ -1358,37 +1358,57 @@ async def publish_audio_button(
         cover_url = ""
         cover_media_id = 0
 
-        # خطای تولید یا آپلود کاور نباید انتشار پست را متوقف کند.
-        try:
-            cover_path = await asyncio.to_thread(
-                generate_song_cover,
-                data.get("title", ""),
-                data.get("lyrics", ""),
-                data.get("category", "موسیقی")
-            )
+        # کاور و پیش‌نمایش مستقل‌اند؛ آماده‌سازی و آپلود هم‌زمان برای کاهش زمان کل.
+        async def prepare_cover_asset():
+            try:
+                local_cover = await asyncio.to_thread(
+                    generate_song_cover,
+                    data.get("title", ""),
+                    data.get("lyrics", ""),
+                    data.get("category", "موسیقی")
+                )
+                cover_data = await asyncio.to_thread(
+                    upload_cover_details_to_wordpress,
+                    str(local_cover)
+                )
+                return (
+                    local_cover,
+                    str(cover_data.get("url") or ""),
+                    int(cover_data.get("id") or 0),
+                )
+            except Exception:
+                log.exception("Automatic cover generation/upload failed")
+                return (None, "", 0)
 
-            cover_data = await asyncio.to_thread(
-                upload_cover_details_to_wordpress,
-                str(cover_path)
-            )
-            cover_url = str(cover_data.get("url") or "")
-            cover_media_id = int(cover_data.get("id") or 0)
-
-            log.info("Bia2Lox cover uploaded successfully.")
-
-        except Exception:
-            log.exception("Automatic cover generation/upload failed")
-            errors.append(
-                "ساخت یا آپلود کاور ناموفق بود؛ انتشار پست بدون کاور ادامه می‌یابد."
-            )
-
-        try:
-            preview_path = await create_30_second_preview(context, data)
-
-            preview_url = await asyncio.to_thread(
+        async def prepare_preview_asset():
+            local_preview = await create_30_second_preview(context, data)
+            remote_preview = await asyncio.to_thread(
                 upload_preview_to_wordpress,
-                str(preview_path)
+                str(local_preview)
             )
+            if not remote_preview:
+                raise RuntimeError("آپلود پیش‌نمایش در وردپرس آدرس برنگرداند.")
+            return local_preview, remote_preview
+
+        cover_result, preview_result = await asyncio.gather(
+            prepare_cover_asset(),
+            prepare_preview_asset(),
+            return_exceptions=True,
+        )
+        if isinstance(cover_result, Exception):
+            log.exception("Cover task failed", exc_info=cover_result)
+            cover_path, cover_url, cover_media_id = None, "", 0
+            errors.append("ساخت یا آپلود کاور ناموفق بود؛ انتشار پست بدون کاور ادامه می‌یابد.")
+        else:
+            cover_path, cover_url, cover_media_id = cover_result
+            if not cover_url:
+                errors.append("ساخت یا آپلود کاور ناموفق بود؛ انتشار پست بدون کاور ادامه می‌یابد.")
+            else:
+                log.info("Bia2Lox cover uploaded successfully.")
+
+        if isinstance(preview_result, Exception):
+            raise preview_result
+        preview_path, preview_url = preview_result
 
             print(
                 f"[LYRICS CHECK] chars={len(str(data.get('lyrics') or '').strip())} "
