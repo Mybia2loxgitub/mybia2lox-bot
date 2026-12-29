@@ -631,7 +631,7 @@ async def transcribe_media(msg, context):
 
         # تشخیص دوم فقط برای متن‌های مشکوک اجرا می‌شود.
         needs_second_pass = (
-            len(preferred_text.split()) < 12
+            looks_suspicious(preferred_text)
             or "[نامفهوم]" in preferred_text
             or "نامفهوم" in preferred_text
         )
@@ -739,6 +739,12 @@ async def transcribe_media(msg, context):
                 else "⚠️ متن خام استفاده شد؛ بازبینی هوشمند انجام نشد."
             )
         )
+
+        if looks_suspicious(final_text):
+            raise RuntimeError(
+                "متن استخراج‌شده معتبر نیست یا فقط شامل برچسبی مثل «موسیقی» است؛ "
+                "برای جلوگیری از انتشار پست بدون متن، انتشار متوقف شد."
+            )
 
         return {
             "job_id": job_id,
