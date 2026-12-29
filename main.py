@@ -887,15 +887,31 @@ async def handle_video(
     update: Update,
     context: ContextTypes.DEFAULT_TYPE
 ):
-    """Compatibility entry point: use the same Instagram pipeline as URL submissions."""
-    if not is_admin(update):
-        await update.effective_message.reply_text("دسترسی ندارید.")
+    """Send administrator video uploads through the exact URL-processing pipeline."""
+    msg = update.effective_message
+    if msg is None or not is_admin(update):
         return
 
-    # Keep one processing and metadata flow for both Instagram URLs and
-    # administrator-uploaded Telegram videos. Do not send intermediate
-    # transcription files or use the legacy title-only prompt here.
+    media = msg.video or msg.video_note
+    if media is None and msg.document is not None:
+        candidate = msg.document
+        filename = str(getattr(candidate, "file_name", "") or "").lower()
+        mime_type = str(getattr(candidate, "mime_type", "") or "").lower()
+        video_extensions = (".mp4", ".mov", ".m4v", ".webm", ".mkv", ".avi", ".3gp")
+        if mime_type.startswith("video/") or filename.endswith(video_extensions):
+            media = candidate
+
+    # Do not consume ordinary documents: audio files must continue to the
+    # dedicated audio handler and retain their existing workflow.
+    if media is None:
+        return
+
     await handle_instagram_auto_link(update, context)
+
+    # Prevent any later handler from processing this same video as audio or
+    # as a generic attachment.
+    from telegram.ext import ApplicationHandlerStop
+    raise ApplicationHandlerStop
 
 
 
@@ -1634,11 +1650,20 @@ def main():
     app.add_handler(
         MessageHandler(
             (filters.TEXT & ~filters.COMMAND & (filters.Regex(INSTAGRAM_LINK_PATTERN) | filters.Entity("text_link")))
-            | (filters.CAPTION & (filters.CaptionRegex(INSTAGRAM_LINK_PATTERN) | filters.CaptionEntity("text_link")))
-            | filters.VIDEO
-            | filters.Document.VIDEO,
+            | (filters.CAPTION & (filters.CaptionRegex(INSTAGRAM_LINK_PATTERN) | filters.CaptionEntity("text_link"))),
             handle_instagram_auto_link
         )
+    )
+
+    # Capture administrator video uploads first, including document uploads
+    # whose MIME type is missing but whose filename identifies a video.
+    app.add_handler(
+        MessageHandler(
+            (filters.VIDEO | filters.VIDEO_NOTE | filters.Document.ALL)
+            & filters.User(user_id=int(ADMIN_USER_ID)),
+            handle_video
+        ),
+        group=-2,
     )
 
     app.add_handler(
