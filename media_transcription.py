@@ -106,15 +106,21 @@ def merge_overlapping_text(parts):
 
 
 def looks_suspicious(text):
-    """بررسی اولیه خروجی برای تشخیص موارد مشکوک."""
-    if not text or len(text.strip()) < 5:
+    """رد متن خالی، برچسب‌های جایگزین و خروجی تکراری؛ نه ترانه‌های کوتاه واقعی."""
+    value = str(text or "").strip()
+    if not value:
         return True
 
-    words = text.split()
-
-    if len(words) < 4:
+    normalized = re.sub(r"[\W_]+", "", value, flags=re.UNICODE)
+    normalized = normalized.replace("\u200c", "").casefold()
+    placeholders = {
+        "موسیقی", "متنترانه", "متنآهنگ", "ناموجود",
+        "متنترانهدر‌دسترسنیست", "متنترانههنوزتأییدنشدهاست",
+    }
+    if normalized in placeholders:
         return True
 
+    words = value.split()
     if len(set(words)) == 1 and len(words) > 5:
         return True
 
