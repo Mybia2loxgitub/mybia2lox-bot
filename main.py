@@ -1351,64 +1351,64 @@ async def publish_audio_button(
             log.exception("Channel publishing failed")
             errors.append("انتشار در کانال ناموفق بود.")
 
-    # ساخت کاور خودکار، پیش‌نمایش ۳۰ ثانیه‌ای و انتشار در Blogger
+    # ساخت کاور و پیش‌نمایش هم‌زمان؛ خطای کاور مانع انتشار متن معتبر نمی‌شود.
     if publish_blog:
         preview_path = None
         cover_path = None
         cover_url = ""
         cover_media_id = 0
 
-        # کاور و پیش‌نمایش مستقل‌اند؛ آماده‌سازی و آپلود هم‌زمان برای کاهش زمان کل.
-        async def prepare_cover_asset():
-            try:
-                local_cover = await asyncio.to_thread(
-                    generate_song_cover,
-                    data.get("title", ""),
-                    data.get("lyrics", ""),
-                    data.get("category", "موسیقی")
-                )
-                cover_data = await asyncio.to_thread(
-                    upload_cover_details_to_wordpress,
-                    str(local_cover)
-                )
-                return (
-                    local_cover,
-                    str(cover_data.get("url") or ""),
-                    int(cover_data.get("id") or 0),
-                )
-            except Exception as exc:
-                log.exception("Automatic cover generation/upload failed: %s", exc)
-                return (None, "", 0)
+        try:
+            async def prepare_cover_asset():
+                try:
+                    local_cover = await asyncio.to_thread(
+                        generate_song_cover,
+                        data.get("title", ""),
+                        data.get("lyrics", ""),
+                        data.get("category", "موسیقی")
+                    )
+                    cover_data = await asyncio.to_thread(
+                        upload_cover_details_to_wordpress,
+                        str(local_cover)
+                    )
+                    return (
+                        local_cover,
+                        str(cover_data.get("url") or ""),
+                        int(cover_data.get("id") or 0),
+                    )
+                except Exception as exc:
+                    log.exception("Automatic cover generation/upload failed: %s", exc)
+                    return (None, "", 0)
 
-        async def prepare_preview_asset():
-            local_preview = await create_30_second_preview(context, data)
-            remote_preview = await asyncio.to_thread(
-                upload_preview_to_wordpress,
-                str(local_preview)
+            async def prepare_preview_asset():
+                local_preview = await create_30_second_preview(context, data)
+                remote_preview = await asyncio.to_thread(
+                    upload_preview_to_wordpress,
+                    str(local_preview)
+                )
+                if not remote_preview:
+                    raise RuntimeError("آپلود پیش‌نمایش در وردپرس آدرس برنگرداند.")
+                return local_preview, remote_preview
+
+            cover_result, preview_result = await asyncio.gather(
+                prepare_cover_asset(),
+                prepare_preview_asset(),
+                return_exceptions=True,
             )
-            if not remote_preview:
-                raise RuntimeError("آپلود پیش‌نمایش در وردپرس آدرس برنگرداند.")
-            return local_preview, remote_preview
 
-        cover_result, preview_result = await asyncio.gather(
-            prepare_cover_asset(),
-            prepare_preview_asset(),
-            return_exceptions=True,
-        )
-        if isinstance(cover_result, Exception):
-            log.error("Cover task failed: %s", cover_result)
-            cover_path, cover_url, cover_media_id = None, "", 0
-            errors.append("ساخت یا آپلود کاور ناموفق بود؛ انتشار پست بدون کاور ادامه می‌یابد.")
-        else:
-            cover_path, cover_url, cover_media_id = cover_result
-            if not cover_url:
+            if isinstance(cover_result, Exception):
+                log.error("Cover task failed: %s", cover_result)
                 errors.append("ساخت یا آپلود کاور ناموفق بود؛ انتشار پست بدون کاور ادامه می‌یابد.")
             else:
-                log.info("Bia2Lox cover uploaded successfully.")
+                cover_path, cover_url, cover_media_id = cover_result
+                if not cover_url:
+                    errors.append("ساخت یا آپلود کاور ناموفق بود؛ انتشار پست بدون کاور ادامه می‌یابد.")
+                else:
+                    log.info("Bia2Lox cover uploaded successfully.")
 
-        if isinstance(preview_result, Exception):
-            raise preview_result
-        preview_path, preview_url = preview_result
+            if isinstance(preview_result, Exception):
+                raise preview_result
+            preview_path, preview_url = preview_result
 
             print(
                 f"[LYRICS CHECK] chars={len(str(data.get('lyrics') or '').strip())} "
@@ -1426,14 +1426,13 @@ async def publish_audio_button(
                 artist=data.get("artist", ""),
                 song_name=data.get("song") or data.get("song_name", ""),
                 cover_media_id=cover_media_id
-                )
-
+            )
             blog_ok = True
 
         except Exception:
-            log.exception("Preview upload or Blogger publishing failed")
+            log.exception("Preview upload or WordPress publishing failed")
             errors.append(
-                "انتشار وبلاگ یا ساخت/آپلود پیش‌نمایش ۳۰ ثانیه‌ای ناموفق بود."
+                "انتشار وردپرس یا ساخت/آپلود پیش‌نمایش ۳۰ ثانیه‌ای ناموفق بود."
             )
 
         finally:
