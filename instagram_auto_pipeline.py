@@ -733,9 +733,7 @@ async def handle_instagram_auto_link(update, context) -> None:
             song = song or str(metadata.get("track") or "").strip()
             artist = artist or str(metadata.get("artist") or "").strip()
             if not song:
-                song = f"قطعه جدید – Instagram {shortcode}"
-                artist = artist or ""
-                LOG.warning("شناسه آهنگ موجود نیست؛ استفاده از عنوان موقت برای %s", shortcode)
+                LOG.warning("نام آهنگ از شناسایی خودکار به دست نیامد؛ از مدیر دریافت می‌شود: %s", shortcode)
             identify_cache.write_text(
                 json.dumps({"artist": artist, "song": song}, ensure_ascii=False),
                 encoding="utf-8"
@@ -816,10 +814,10 @@ async def handle_instagram_auto_link(update, context) -> None:
         _status(shortcode, url, "awaiting_metadata", "منتظر نام خواننده و آهنگ از مدیر")
         await status_msg.edit_text(
             "✅ آماده‌سازی پست تمام شد؛ هنوز در سایت منتشر نشده است.\n\n"
-            "لطفاً فقط این دو مورد را در دو خط جداگانه بنویس و بفرست:\n"
-            "نام خواننده: مانیار\n"
-            "نام آهنگ: می‌ترسیدم\n\n"
-            "پس از دریافت پاسخ، دسته‌بندی خواننده ساخته و پست با همان قالب قبلی منتشر می‌شود."
+            "لطفاً این دو خط را تکمیل و ارسال کن؛ هیچ مقدار پیش‌فرضی وجود ندارد:\n"
+            "نام خواننده: \n"
+            "نام آهنگ: \n\n"
+            "اگر نام خواننده مشخص نیست، خط اول را خالی بگذار؛ نام آهنگ لازم است."
         )
     except Exception as exc:
         LOG.exception("Instagram pipeline failed for %s", shortcode)
@@ -875,28 +873,29 @@ async def handle_instagram_metadata_reply(update, context) -> None:
     raw = (msg.text or "").strip()
     # Accept the new labeled two-line format; keep the old formats compatible.
     artist = song = ""
-    labeled_artist = re.search(r"(?im)^\s*(?:نام\s*)?خواننده\s*[:：-]\s*(.+?)\s*$", raw)
-    labeled_song = re.search(r"(?im)^\s*(?:نام\s*)?آهنگ\s*[:：-]\s*(.+?)\s*$", raw)
+    labeled_artist = re.search(r"(?im)^\s*(?:نام\s*)?خواننده\s*[:：-]\s*(.*?)\s*$", raw)
+    labeled_song = re.search(r"(?im)^\s*(?:نام\s*)?آهنگ\s*[:：-]\s*(.*?)\s*$", raw)
     if labeled_artist and labeled_song:
         artist, song = labeled_artist.group(1).strip(), labeled_song.group(1).strip()
     elif "|" in raw:
         artist, song = [part.strip() for part in raw.split("|", 1)]
     else:
         parts = [part.strip() for part in raw.splitlines() if part.strip()]
-        artist, song = (parts[0], parts[1]) if len(parts) >= 2 else ("", "")
+        artist, song = (parts[0], parts[1]) if len(parts) >= 2 else ("", parts[0] if parts else "")
 
     from telegram.ext import ApplicationHandlerStop
-    if not artist or not song:
+    if not song:
         await msg.reply_text(
-            "هر دو مورد لازم است؛ لطفاً در دو خط جداگانه بفرست:\n"
-            "نام خواننده: مانیار\n"
-            "نام آهنگ: می‌ترسیدم"
+            "نام آهنگ لازم است؛ نام خواننده اختیاری است. این دو خط را بدون مقدار نمونه بفرست:\n"
+            "نام خواننده: \n"
+            "نام آهنگ: \n"
+            "اگر خواننده مشخص نیست، خط اول را خالی بگذار."
         )
         raise ApplicationHandlerStop
 
     shortcode = str(pending.get("shortcode") or pending_path.parent.name)
     source_url = str(pending.get("url") or "")
-    title = f"دانلود آهنگ {song} از {artist}"
+    title = f"دانلود آهنگ {song} از {artist}" if artist else f"دانلود آهنگ {song}"
     try:
         from wordpress_api import publish_wordpress_post
         post_url = await asyncio.to_thread(
@@ -912,11 +911,17 @@ async def handle_instagram_metadata_reply(update, context) -> None:
             raise RuntimeError("وردپرس لینک پست منتشرشده را برنگرداند.")
         _status(shortcode, source_url, "published", str(post_url))
         pending_path.unlink(missing_ok=True)
-        await msg.reply_text(
-            f"✅ نام‌ها ثبت شد و پست منتشر شد.\n"
-            f"🎤 خواننده: {artist}\n🎵 آهنگ: {song}\n"
-            f"📂 دسته‌بندی خواننده: {artist}\n🌐 {post_url}"
-        )
+        confirmation_lines = [
+            "✅ اطلاعات ثبت شد و پست منتشر شد.",
+            f"🎵 آهنگ: {song}",
+        ]
+        if artist:
+            confirmation_lines.extend([
+                f"🎤 خواننده: {artist}",
+                f"📂 دسته‌بندی خواننده: {artist}",
+            ])
+        confirmation_lines.append(f"🌐 {post_url}")
+        await msg.reply_text("\n".join(confirmation_lines))
     except Exception as exc:
         LOG.exception("Instagram WordPress publish failed after metadata confirmation")
         await msg.reply_text(
