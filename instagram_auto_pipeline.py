@@ -636,12 +636,17 @@ async def handle_instagram_auto_link(update, context) -> None:
     admin_id = os.getenv("ADMIN_USER_ID", "").strip()
     if not msg or not user or not admin_id or str(user.id) != admin_id:
         return
-    # Accept either an Instagram URL or a video uploaded directly in Telegram.
-    media = getattr(msg, "video", None)
+    # Accept an Instagram URL or common Telegram video representations:
+    # video, video note, or a document identified by MIME type or filename.
+    media = getattr(msg, "video", None) or getattr(msg, "video_note", None)
     if media is None:
         candidate = getattr(msg, "document", None)
-        if candidate is not None and str(getattr(candidate, "mime_type", "")).lower().startswith("video/"):
-            media = candidate
+        if candidate is not None:
+            mime_type = str(getattr(candidate, "mime_type", "") or "").lower()
+            filename = str(getattr(candidate, "file_name", "") or "").lower()
+            video_extensions = (".mp4", ".mov", ".m4v", ".webm", ".mkv", ".avi", ".3gp")
+            if mime_type.startswith("video/") or filename.endswith(video_extensions):
+                media = candidate
     is_telegram_video = media is not None
 
     if is_telegram_video:
@@ -700,10 +705,9 @@ async def handle_instagram_auto_link(update, context) -> None:
             f"پس از پایان محدودیت (حدود {max(1, wait_seconds // 60)} دقیقه) خودکار بررسی می‌شود."
         )
         return
-    status_msg = await msg.reply_text(
-        "⏳ ویدئوی تلگرام دریافت شد؛ پردازش شروع شد..."
-        if is_telegram_video else "⏳ لینک دریافت شد؛ پردازش شروع شد..."
-    )
+    # Both input types use the same user-facing status and the same
+    # processing, transcription, metadata, cover and publishing pipeline.
+    status_msg = await msg.reply_text("⏳ ورودی دریافت شد؛ پردازش شروع شد...")
     job_dir = WORK_DIR / shortcode
     try:
         _status(shortcode, url, "processing")
@@ -743,35 +747,6 @@ async def handle_instagram_auto_link(update, context) -> None:
         audio_path = job_dir / "audio.wav"
         await status_msg.edit_text("🎧 کلیپ دریافت شد؛ استخراج صدا...")
         await asyncio.to_thread(_extract_audio, video_path, audio_path)
-
-        if False:  # لینک ارسالی مستقیم ادمین مجاز است
-            limit = 49 * 1024 * 1024
-            if video_path.stat().st_size <= limit:
-                with open(video_path, "rb") as media_file:
-                    await msg.reply_document(
-                        document=media_file,
-                        filename="Instagram_Public_Video" + video_path.suffix
-                    )
-                delivered = "فایل ویدئویی"
-            else:
-                mp3_path = job_dir / "instagram_audio.mp3"
-                await asyncio.to_thread(_make_full_mp3, video_path, mp3_path)
-                if mp3_path.stat().st_size > limit:
-                    raise RuntimeError("حجم فایل صوتی برای ارسال تلگرام بیش از حد مجاز است.")
-                with open(mp3_path, "rb") as media_file:
-                    await msg.reply_document(
-                        document=media_file,
-                        filename="Instagram_Public_Audio.mp3"
-                    )
-                delivered = "فایل صوتی MP3"
-
-            _status(shortcode, url, "converted", delivered)
-            await status_msg.edit_text(
-                "✅ لینک عمومی دریافت و به فایل تبدیل شد.\n"
-                f"📁 {delivered}\n"
-                "ℹ️ چون مجوز انتشار این حساب تأیید نشده، در وردپرس منتشر نشد."
-            )
-            return
 
         identify_cache = job_dir / "identification.json"
         identified = {}
@@ -926,6 +901,10 @@ async def handle_instagram_metadata_reply(update, context) -> None:
         return
 
     raw = (msg.text or "").strip()
+    # Do not mistake a new Instagram URL for a metadata reply when another
+    # job is waiting for its artist/song details.
+    if INSTAGRAM_RE.search(raw):
+        return
     # Accept the new labeled two-line format; keep the old formats compatible.
     artist = song = ""
     labeled_artist = re.search(r"(?im)^\s*(?:نام\s*)?خواننده\s*[:：-]\s*(.*?)\s*$", raw)
