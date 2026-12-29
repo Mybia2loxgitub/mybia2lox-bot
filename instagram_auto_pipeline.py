@@ -179,8 +179,8 @@ def _clean_asr_lyrics(text: str) -> str:
     while lines and lines[-1].casefold() in labels:
         lines.pop()
     value = " ".join(lines).strip()
-    value = re.sub(r"^(?:موسیقی)\\s+", "", value).strip()
-    value = re.sub(r"\\s+(?:موسیقی)$", "", value).strip()
+    value = re.sub(r"^(?:موسیقی)\s+", "", value).strip()
+    value = re.sub(r"\s+(?:موسیقی)$", "", value).strip()
     return value
 
 
