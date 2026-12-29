@@ -11,6 +11,7 @@ import asyncio
 from concurrent.futures import ThreadPoolExecutor
 import base64
 import hashlib
+import html
 import hmac
 import json
 import logging
@@ -279,6 +280,22 @@ class InstagramRateLimitError(RuntimeError):
         super().__init__(detail)
 
 
+def _is_instagram_rate_limit(detail: str) -> bool:
+    """Recognize common yt-dlp/Python/HTML-escaped forms of Instagram HTTP 429."""
+    value = html.unescape(str(detail or "")).lower()
+    patterns = (
+        r"\\bhttp\\s*error\\s*429\\b",
+        r"\\bhttperror\\s*[:(]?\\s*429\\b",
+        r"\\bhttp\\s+429\\b",
+        r"\\bstatus(?:\\s+code)?\\s*[:=]?\\s*429\\b",
+        r"\\b429\\s*[:,-]?\\s*too\\s+many\\s+requests\\b",
+        r"\\btoo\\s+many\\s+requests\\b",
+        r"\\brate[- ]?limit(?:ed|ing)?\\b",
+        r"\\brequest limit exceeded\\b",
+    )
+    return any(re.search(pattern, value, re.I) for pattern in patterns)
+
+
 def _retry_after_from_error(detail: str) -> int:
     # Honor either the numeric or HTTP-date form of the Retry-After header
     # when yt-dlp includes it in its diagnostic output.
@@ -325,23 +342,20 @@ def _run_ytdlp(base: list[str], arguments: list[str], timeout: int) -> str:
             return _run(*(command + arguments), timeout=timeout)
         except Exception as exc:
             last_error = exc
-            detail = str(exc).lower()
-            if (
-                "http error 429" in detail
-                or "http 429" in detail
-                or "status code 429" in detail
-                or "too many requests" in detail
-                or "rate-limit" in detail
-                or "rate limit" in detail
-            ):
-                retry_after = _retry_after_from_error(str(exc))
+            raw_detail = str(exc)
+            detail = html.unescape(raw_detail).lower()
+            # A 429 is not a transient connection failure: never retry it in
+            # this request loop or switch IP families. Persist a shared
+            # cooldown and let the durable queue retry later.
+            if _is_instagram_rate_limit(raw_detail):
+                retry_after = _retry_after_from_error(raw_detail)
                 _set_global_cooldown(int(time.time()) + retry_after)
                 LOG.warning(
                     "Instagram rate limit (HTTP 429); global cooldown=%ss; "
-                    "all Instagram jobs are deferred: %s",
-                    retry_after, str(exc)[-500:],
+                    "Instagram jobs are deferred: %s",
+                    retry_after, raw_detail[-500:],
                 )
-                raise InstagramRateLimitError(retry_after, str(exc)) from exc
+                raise InstagramRateLimitError(retry_after, raw_detail) from exc
             if not any(marker in detail for marker in transient_markers):
                 raise
             if attempt < len(retry_waits):
@@ -817,8 +831,9 @@ async def handle_instagram_auto_link(update, context) -> None:
             wait_minutes = max(1, retry_after // 60)
             user_notice = (
                 "⚠️ اینستاگرام محدودیت موقت ۴۲۹ اعمال کرده است.\n"
-                f"لینک محفوظ است و بدون تلاش‌های فشرده، حداقل پس از حدود {wait_minutes} دقیقه دوباره بررسی می‌شود.\n"
-                "پردازش لینک‌های دیگر متوقف نمی‌شود.\n\n"
+                f"این لینک در صف پایدار محفوظ است و پس از حدود {wait_minutes} دقیقه دوباره بررسی می‌شود.\n"
+                "برای جلوگیری از تشدید محدودیت، دریافت لینک‌های اینستاگرام تا پایان مهلت مکث می‌کند؛ "
+                "بخش‌های مستقل ربات و انتشار خودکار سایت غیرفعال نمی‌شوند.\n\n"
                 + str(exc)[:500]
             )
         else:
