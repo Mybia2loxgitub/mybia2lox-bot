@@ -201,6 +201,34 @@ def _has_usable_persian_lyrics(text: str) -> bool:
     return len(words) >= 2 and len(set(words)) >= 2 and sum(map(len, words)) >= 8
 
 
+def _whisper_small_fallback(audio_path: Path, reason: str) -> str:
+    """Fast CPU fallback: prefer Whisper Small, then Base; never jump to Medium."""
+    whisper = Path.home() / "whisper.cpp" / "build" / "bin" / "whisper-cli"
+    models = Path.home() / "whisper.cpp" / "models"
+    model = models / "ggml-small.bin"
+    if not model.is_file():
+        model = models / "ggml-base.bin"
+    if not whisper.is_file() or not model.is_file():
+        raise RuntimeError(
+            f"{reason}; مدل سریع محلی Small/Base یا موتور whisper.cpp پیدا نشد."
+        )
+    output_prefix = audio_path.parent / "lyrics_whisper_small"
+    output_txt = Path(str(output_prefix) + ".txt")
+    _run(
+        str(whisper), "--no-gpu", "-m", str(model), "-f", str(audio_path),
+        "-l", "fa", "-t", os.getenv("WHISPER_THREADS", "4"), "--prompt",
+        "ترانه فارسی محاوره‌ای؛ فقط کلمات شنیده‌شده را به خط فارسی بنویس. حدس نزن.",
+        "-otxt", "-of", str(output_prefix), "-np", timeout=360,
+    )
+    if not output_txt.is_file():
+        raise RuntimeError(f"{reason}; مدل محلی فایل متن تولید نکرد.")
+    lyrics = _clean_asr_lyrics(output_txt.read_text(encoding="utf-8", errors="replace"))
+    if not _has_usable_persian_lyrics(lyrics):
+        raise RuntimeError(f"{reason}; مدل سریع محلی هم متن فارسی قابل‌استفاده استخراج نکرد.")
+    (audio_path.parent / "lyrics.txt").write_text(lyrics + "\n", encoding="utf-8")
+    return lyrics
+
+
 def _whisper_medium_transcribe(audio_path: Path) -> str:
     """Prefer fast cloud ASR; retry bad Turbo labels with the full Whisper model."""
     if not audio_path.is_file():
@@ -219,33 +247,35 @@ def _whisper_medium_transcribe(audio_path: Path) -> str:
     # to explicitly prefer local processing.
     provider = os.getenv("INSTAGRAM_ASR_PROVIDER", "groq").strip().lower()
     if provider != "local":
-        if not os.getenv("GROQ_API_KEY", "").strip():
-            raise RuntimeError(
-                "برای استخراج سریع متن، GROQ_API_KEY در فایل .env تنظیم نشده است. "
-                "برای جلوگیری از انتظار طولانی، مدل سنگین محلی خودکار اجرا نشد."
-            )
         try:
+            if not os.getenv("GROQ_API_KEY", "").strip():
+                raise RuntimeError("کلید Groq تنظیم نشده است.")
             lyrics = _clean_asr_lyrics(_groq_fast_transcribe(audio_path))
             if not _has_usable_persian_lyrics(lyrics):
-                LOG.warning("Turbo ASR returned a label/empty transcript; retrying full Whisper model for %s", audio_path.parent.name)
+                LOG.warning("Turbo ASR returned unusable Persian lyrics; trying Groq Large V3 for %s", audio_path.parent.name)
                 from media_transcription import groq_transcribe_audio
-                lyrics = groq_transcribe_audio(
+                lyrics = _clean_asr_lyrics(groq_transcribe_audio(
                     audio_path,
-                    prompt="صدای خوانندگی و ترانه فارسی است. تمام کلمات خوانده‌شده را دقیق و کامل بنویس؛ اگر فقط موسیقی بی‌کلام است متن نساز.",
+                    prompt="صدای خوانندگی و ترانه فارسی است. تمام کلمات خوانده‌شده را دقیق بنویس؛ اگر بی‌کلام است متن نساز.",
                     model_override="whisper-large-v3",
-                ).strip()
-            lyrics = _clean_asr_lyrics(lyrics)
+                ))
             if not _has_usable_persian_lyrics(lyrics):
-                raise RuntimeError("مدل‌های تشخیص گفتار متن ترانه فارسی قابل‌استفاده‌ای استخراج نکردند؛ برچسب‌هایی مانند «موسیقی» به‌عنوان متن پذیرفته نمی‌شوند.")
-            groq_cache.write_text(lyrics + "\n", encoding="utf-8")
-            (audio_path.parent / "lyrics.txt").write_text(lyrics + "\n", encoding="utf-8")
+                raise RuntimeError("Groq متن ترانه فارسی قابل‌استفاده استخراج نکرد.")
+            groq_cache.write_text(lyrics + "\\n", encoding="utf-8")
+            (audio_path.parent / "lyrics.txt").write_text(lyrics + "\\n", encoding="utf-8")
             return lyrics
         except Exception as exc:
-            LOG.exception("Fast Groq Turbo ASR failed")
-            raise RuntimeError(
-                "استخراج سریع متن از Groq ناموفق شد؛ برای جلوگیری از تأخیر چنددقیقه‌ای "
-                "به Whisper محلی سنگین منتقل نشد. جزئیات: " + str(exc)[:700]
-            ) from exc
+            LOG.warning("Groq ASR failed or returned a label; switching to fast local Small/Base: %s", exc)
+            try:
+                lyrics = _whisper_small_fallback(audio_path, str(exc))
+                LOG.info("Fast local Persian ASR fallback succeeded for %s", audio_path.parent.name)
+                return lyrics
+            except Exception as local_exc:
+                LOG.exception("Fast local Small/Base ASR fallback failed")
+                raise RuntimeError(
+                    "استخراج سریع Groq و مدل پشتیبان سریع محلی ناموفق بود. "
+                    "مدل Medium اجرا نشد. جزئیات: " + str(local_exc)[:600]
+                ) from local_exc
 
     cached = audio_path.parent / "lyrics_whisper_medium.txt"
     if cached.is_file() and cached.stat().st_size:
