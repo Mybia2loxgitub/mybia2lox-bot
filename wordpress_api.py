@@ -167,6 +167,7 @@ def publish_wordpress_post(
             return found[0]["link"]
 
     lyrics = str(lyrics or "").replace("\r\n", "\n").replace("\r", "\n").strip()
+    lyrics_unverified = lyrics == "متن ترانه هنوز تأیید نشده است"
     lyric_lines = [line.strip() for line in lyrics.splitlines() if line.strip()]
     placeholder_lines = {
         "موسیقی", "متن ترانه", "متن آهنگ", "ناموجود",
@@ -186,7 +187,7 @@ def publish_wordpress_post(
         "موسیقی", "متنترانه", "متنآهنگ", "متنترانهدر‌دسترسنیست",
         "متنترانههنوزتأییدنشدهاست", "ناموجود"
     }
-    if (
+    if not lyrics_unverified and (
         not lyrics
         or normalized_lyrics in placeholder_lyrics
         or not re.search(r"[\u0600-\u06FF]", lyrics)
@@ -272,7 +273,16 @@ def publish_wordpress_post(
     )
 
     lyrics_html = ""
-    if lyrics and lyrics.strip():
+    if lyrics_unverified:
+        lyrics_html = (
+            '<h3 style="margin:22px 0 12px">متن ترانه</h3>'
+            '<div dir="rtl" style="background:linear-gradient(135deg,#111827,#273449);'
+            'border:1px solid rgba(255,255,255,.32);border-radius:16px;'
+            'padding:20px;color:#fff;text-align:right;font-family:tahoma;line-height:2">'
+            'متن ترانه پس از بررسی دقیق به این صفحه اضافه خواهد شد.'
+            '</div>'
+        )
+    elif lyrics and lyrics.strip():
         bg = (
             f"background-image:linear-gradient(rgba(8,12,25,.86),"
             f"rgba(8,12,25,.91)),url('{safe_cover}');"
