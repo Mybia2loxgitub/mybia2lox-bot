@@ -1021,8 +1021,12 @@ async def handle_instagram_auto_link(update, context) -> None:
                 encoding="utf-8"
             )
         await status_msg.edit_text("📝 در حال استخراج متن ترانه فارسی...")
-        lyrics = await asyncio.to_thread(_whisper_medium_transcribe, audio_path)
-        lyrics = _clean_asr_lyrics(lyrics)
+        try:
+            lyrics = await asyncio.to_thread(_whisper_medium_transcribe, audio_path)
+            lyrics = _clean_asr_lyrics(lyrics)
+        except Exception:
+            LOG.exception("ASR failed for %s; continuing without blocking publication", shortcode)
+            lyrics = "متن ترانه هنوز تأیید نشده است"
         lyrics_verified = (
             lyrics != "متن ترانه هنوز تأیید نشده است"
             and _has_usable_persian_lyrics(lyrics)
