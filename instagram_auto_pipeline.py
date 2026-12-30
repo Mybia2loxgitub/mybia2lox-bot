@@ -751,7 +751,7 @@ async def retry_queued_instagram_jobs(context) -> None:
                 artist = str(pending.get("artist") or "").strip()
                 song = str(pending.get("song") or "").strip()
                 lyrics = str(pending.get("lyrics") or "").strip()
-                if not song or not _has_usable_persian_lyrics(lyrics):
+                if not song:
                     continue
                 with _db() as conn:
                     row = conn.execute(
@@ -1244,34 +1244,12 @@ async def handle_instagram_metadata_reply(update, context) -> None:
     shortcode = str(pending.get("shortcode") or pending_path.parent.name)
     source_url = str(pending.get("url") or "")
     lyrics = str(pending.get("lyrics") or "").strip()
-    lyrics_verified = bool(pending.get("lyrics_verified", False))
-    # Older pending jobs have no verification flag; re-check them instead of
-    # blindly publishing the plausible-looking transcript produced by old code.
-    if not lyrics_verified:
-        audio_path = pending_path.parent / "audio.wav"
-        if not audio_path.is_file():
-            _status(shortcode, source_url, "awaiting_metadata", "فایل صوتی برای بررسی دوباره متن پیدا نشد؛ فایل‌های آماده حفظ شده‌اند.")
-            await msg.reply_text("فایل صوتی این کار پیدا نشد؛ اطلاعات آماده حذف نشده است.")
-            raise ApplicationHandlerStop
-        await msg.reply_text("متن قبلی تأیید نشده بود؛ بررسی دوباره و مقایسه دو مدل را انجام می‌دهم...")
-        try:
-            lyrics = _clean_asr_lyrics(
-                await asyncio.to_thread(_whisper_medium_transcribe, audio_path)
-            )
-            lyrics_verified = (
-                lyrics != "متن ترانه هنوز تأیید نشده است"
-                and _has_usable_persian_lyrics(lyrics)
-            )
-            if not lyrics_verified:
-                lyrics = "متن ترانه هنوز تأیید نشده است"
-            pending["lyrics"] = lyrics
-            pending["lyrics_verified"] = lyrics_verified
-            pending_path.write_text(json.dumps(pending, ensure_ascii=False), encoding="utf-8")
-        except Exception as exc:
-            _status(shortcode, source_url, "awaiting_metadata", "خطای بررسی متن: " + str(exc))
-            LOG.exception("Instagram lyrics recovery failed for %s", shortcode)
-            await msg.reply_text("بررسی متن ناموفق شد؛ فایل و اطلاعات محفوظ است. خطا: " + str(exc)[:500])
-            raise ApplicationHandlerStop
+    # متن فقط همان یک‌بار در مرحله دریافت فایل استخراج می‌شود؛
+    # هنگام دریافت نام‌ها هیچ‌گونه استخراج مجددی انجام نمی‌دهیم.
+    if not lyrics or lyrics == "متن ترانه هنوز تأیید نشده است":
+        lyrics = "متن ترانه هنوز تأیید نشده است"
+        pending["lyrics"] = lyrics
+        pending["lyrics_verified"] = False
 
     # Save the supplied metadata before contacting WordPress, so a network
     # failure never loses the administrator's artist/song response.
