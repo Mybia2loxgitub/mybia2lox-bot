@@ -682,7 +682,7 @@ async def transcribe_media(msg, context):
             second_path.write_text(comparison_text, encoding="utf-8")
 
             def normalize_for_comparison(value):
-                value = re.sub(r"[\\W_]+", " ", value or "", flags=re.UNICODE)
+                value = re.sub(r"[\W_]+", " ", value or "", flags=re.UNICODE)
                 return " ".join(value.split())
 
             first_words = normalize_for_comparison(preferred_text).split()
