@@ -8,6 +8,7 @@ blocks another.
 from __future__ import annotations
 
 import asyncio
+import difflib
 from concurrent.futures import ThreadPoolExecutor
 import base64
 import hashlib
@@ -199,6 +200,8 @@ def _save_asr_diagnostic(folder: Path, **outputs: str) -> None:
 
 def _clean_asr_lyrics(text: str) -> str:
     """Remove standalone ASR labels accidentally wrapped around a transcript."""
+    if str(text or "").strip() == "متن ترانه هنوز تأیید نشده است":
+        return "متن ترانه هنوز تأیید نشده است"
     labels = {
         "موسیقی", "متن ترانه", "متن آهنگ", "ناموجود",
         "متن ترانه در دسترس نیست", "متن ترانه هنوز تأیید نشده است",
@@ -260,95 +263,132 @@ def _whisper_small_fallback(audio_path: Path, reason: str) -> str:
 
 
 def _whisper_medium_transcribe(audio_path: Path) -> str:
-    """Fast Persian ASR with short chunks, enhanced-audio retry and local fallback."""
+    """Fast Persian lyric ASR with two-model consensus; never trust one plausible transcript."""
+    from media_transcription import groq_transcribe_audio
+
     if not audio_path.is_file():
         raise RuntimeError(f"فایل صوتی پیدا نشد: {audio_path}")
 
     folder = audio_path.parent
-    groq_cache = folder / "lyrics_groq.txt"
-    if groq_cache.is_file() and groq_cache.stat().st_size:
-        cached_text = _clean_asr_lyrics(groq_cache.read_text(encoding="utf-8", errors="replace"))
-        if _has_usable_persian_lyrics(cached_text):
-            (folder / "lyrics.txt").write_text(cached_text + "\n", encoding="utf-8")
-            return cached_text
-
-    provider = os.getenv("INSTAGRAM_ASR_PROVIDER", "groq").strip().lower()
     raw_turbo = ""
     raw_large = ""
     raw_enhanced = ""
-    raw_local = ""
     errors = []
 
-    if provider != "local":
-        try:
-            if not os.getenv("GROQ_API_KEY", "").strip():
-                raise RuntimeError("کلید Groq تنظیم نشده است.")
-
-            raw_turbo = _groq_fast_transcribe(audio_path)
-            lyrics = _clean_asr_lyrics(raw_turbo)
-            if _has_usable_persian_lyrics(lyrics):
-                groq_cache.write_text(lyrics + "\n", encoding="utf-8")
-                (folder / "lyrics.txt").write_text(lyrics + "\n", encoding="utf-8")
-                return lyrics
-
-            from media_transcription import groq_transcribe_audio
-            raw_large = groq_transcribe_audio(
-                audio_path,
-                prompt="صدای خوانندگی و ترانه فارسی است. تمام کلمات خوانده‌شده را دقیق بنویس؛ اگر بی‌کلام است متن نساز.",
-                model_override="whisper-large-v3",
-            )
-            lyrics = _clean_asr_lyrics(raw_large)
-            if _has_usable_persian_lyrics(lyrics):
-                groq_cache.write_text(lyrics + "\n", encoding="utf-8")
-                (folder / "lyrics.txt").write_text(lyrics + "\n", encoding="utf-8")
-                return lyrics
-
-            # Only pay for a second audio pass after the original signal failed.
-            enhanced = _enhance_audio_for_asr(audio_path)
-            raw_enhanced = groq_transcribe_audio(
-                enhanced,
-                prompt="این فایل صدای خوانندگی فارسی است؛ کلمات خوانده‌شده را دقیق و به خط فارسی بنویس.",
-                model_override="whisper-large-v3",
-            )
-            lyrics = _clean_asr_lyrics(raw_enhanced)
-            if _has_usable_persian_lyrics(lyrics):
-                groq_cache.write_text(lyrics + "\n", encoding="utf-8")
-                (folder / "lyrics.txt").write_text(lyrics + "\n", encoding="utf-8")
-                return lyrics
-
-            raise RuntimeError("Groq از صدای اصلی و تقویت‌شده متن فارسی قابل‌استفاده استخراج نکرد.")
-        except Exception as exc:
-            errors.append("Groq: " + str(exc)[:700])
-            LOG.warning("Cloud Persian ASR failed; trying fast local fallback: %s", exc)
-
-    # Keep local processing bounded: Small first, Base if Small is not installed.
     try:
-        try:
-            raw_local = _whisper_small_fallback(audio_path, "; ".join(errors) or "درخواست پردازش محلی")
-        except Exception as first_local_error:
-            errors.append("Whisper original: " + str(first_local_error)[:500])
-            enhanced = _enhance_audio_for_asr(audio_path)
-            raw_local = _whisper_small_fallback(enhanced, "صدای اصلی نتیجه نداد")
-        lyrics = _clean_asr_lyrics(raw_local)
-        if not _has_usable_persian_lyrics(lyrics):
-            raise RuntimeError("مدل سریع محلی متن فارسی قابل‌استفاده استخراج نکرد.")
-        (folder / "lyrics.txt").write_text(lyrics + "\n", encoding="utf-8")
-        return lyrics
-    except Exception as local_error:
-        errors.append("Whisper local: " + str(local_error)[:700])
+        if not os.getenv("GROQ_API_KEY", "").strip():
+            raise RuntimeError("کلید Groq تنظیم نشده است.")
+
+        # The fast Turbo result is useful, but a plausible-looking Persian sentence
+        # is not proof that the sung words were recognized correctly.
+        raw_turbo = _groq_fast_transcribe(audio_path)
+        raw_large = groq_transcribe_audio(
+            audio_path,
+            prompt=(
+                "این صدای خوانندگی فارسی و محاوره‌ای است. تمام واژه‌های واقعاً شنیده‌شده "
+                "را دقیق و به ترتیب بنویس؛ کلمات نامفهوم را حدس نزن."
+            ),
+            model_override="whisper-large-v3",
+        )
+
+        def words(value: str) -> list[str]:
+            value = re.sub(r"[^\u0600-\u06FF0-9]+", " ", str(value or ""))
+            return [x for x in value.split() if x]
+
+        def agreement(left: str, right: str) -> float:
+            a, b = words(left), words(right)
+            if not a or not b:
+                return 0.0
+            return difflib.SequenceMatcher(
+                None, a, b, autojunk=False
+            ).ratio()
+
+        candidates = [
+            ("turbo", raw_turbo),
+            ("large_v3", raw_large),
+        ]
+        score = agreement(raw_turbo, raw_large)
+
+        # Only spend the enhanced-audio pass when the first two recognizers disagree.
+        if score < 0.72:
+            try:
+                enhanced = _enhance_audio_for_asr(audio_path)
+                raw_enhanced = groq_transcribe_audio(
+                    enhanced,
+                    prompt=(
+                        "صدای خوانندگی فارسی است؛ واژه‌های شنیده‌شده را دقیق و به خط فارسی "
+                        "بنویس. متن را حدس نزن و چیزی اضافه نکن."
+                    ),
+                    model_override="whisper-large-v3",
+                )
+                candidates.append(("enhanced_large_v3", raw_enhanced))
+            except Exception as exc:
+                errors.append("enhanced: " + str(exc)[:500])
+                LOG.warning("Enhanced Persian ASR retry failed: %s", exc)
+
+        usable = [
+            (name, _clean_asr_lyrics(text))
+            for name, text in candidates
+            if _has_usable_persian_lyrics(_clean_asr_lyrics(text))
+        ]
+        pair_results = []
+        for i in range(len(usable)):
+            for j in range(i + 1, len(usable)):
+                pair_results.append((
+                    agreement(usable[i][1], usable[j][1]),
+                    usable[i],
+                    usable[j],
+                ))
+        best = max(pair_results, key=lambda item: item[0], default=None)
+
         _save_asr_diagnostic(
             folder,
             groq_turbo=raw_turbo,
-            groq_large=raw_large,
-            groq_enhanced=raw_enhanced,
-            local_whisper=raw_local,
+            groq_large_v3=raw_large,
+            groq_enhanced_large_v3=raw_enhanced,
+            consensus_score=f"{best[0]:.3f}" if best else "0.000",
             errors="\n".join(errors),
         )
-        LOG.exception("All fast Persian ASR attempts failed")
-        raise RuntimeError(
-            "استخراج سریع متن ترانه ناموفق بود؛ خروجی خام برای بررسی در پوشه همین کار ذخیره شد. "
-            + " | ".join(errors)[:1000]
-        ) from local_error
+
+        # A low-confidence transcript must never be shown as full lyrics.
+        # The post itself can still proceed; WordPress displays a neutral notice.
+        if not best or best[0] < 0.72:
+            LOG.warning(
+                "Persian lyric consensus too low; withholding lyrics (score=%.3f)",
+                best[0] if best else 0.0,
+            )
+            return "متن ترانه هنوز تأیید نشده است"
+
+        # Prefer the large-v3 transcript when it belongs to the agreeing pair.
+        pair = [best[1], best[2]]
+        chosen = next(
+            (value for name, value in pair if name in {"large_v3", "enhanced_large_v3"}),
+            pair[0][1],
+        )
+        chosen = _clean_asr_lyrics(chosen)
+        (folder / "lyrics.txt").write_text(chosen + "\n", encoding="utf-8")
+        (folder / "lyrics_groq.txt").write_text(chosen + "\n", encoding="utf-8")
+        (folder / "lyrics_consensus.json").write_text(
+            json.dumps(
+                {"verified": True, "agreement": round(best[0], 4)},
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+        return chosen
+
+    except Exception as exc:
+        errors.append("Groq: " + str(exc)[:700])
+        LOG.warning("Persian lyric consensus failed: %s", exc)
+        _save_asr_diagnostic(
+            folder,
+            groq_turbo=raw_turbo,
+            groq_large_v3=raw_large,
+            groq_enhanced_large_v3=raw_enhanced,
+            errors="\n".join(errors),
+        )
+        # Keep publishing independent from lyric confidence.
+        return "متن ترانه هنوز تأیید نشده است"
 
 def _yt_dlp_base() -> list[str]:
     """Find yt-dlp as a Termux executable or fall back to the installed Python module."""
@@ -977,8 +1017,12 @@ async def handle_instagram_auto_link(update, context) -> None:
         await status_msg.edit_text("📝 در حال استخراج متن ترانه فارسی...")
         lyrics = await asyncio.to_thread(_whisper_medium_transcribe, audio_path)
         lyrics = _clean_asr_lyrics(lyrics)
-        if not _has_usable_persian_lyrics(lyrics):
-            raise RuntimeError("متن ترانه معتبر استخراج نشد؛ فایل محفوظ ماند و پست ناقص ساخته نمی‌شود.")
+        lyrics_verified = (
+            lyrics != "متن ترانه هنوز تأیید نشده است"
+            and _has_usable_persian_lyrics(lyrics)
+        )
+        if not lyrics_verified and lyrics != "متن ترانه هنوز تأیید نشده است":
+            lyrics = "متن ترانه هنوز تأیید نشده است"
         title = f"دانلود آهنگ {song} از {artist}" if artist else f"دانلود آهنگ {song}"
         category = "موسیقی"
         preview_path = job_dir / "preview_30s.mp3"
@@ -1056,6 +1100,7 @@ async def handle_instagram_auto_link(update, context) -> None:
         # Persist prepared assets and wait for the administrator's final names.
         pending = {
             "shortcode": shortcode, "url": url, "lyrics": lyrics,
+            "lyrics_verified": lyrics_verified,
             "preview_url": preview_url, "cover_url": cover_url or "",
             "cover_media_id": cover_media_id, "chat_id": int(user.id),
             "created_at": int(time.time()),
@@ -1189,23 +1234,33 @@ async def handle_instagram_metadata_reply(update, context) -> None:
     shortcode = str(pending.get("shortcode") or pending_path.parent.name)
     source_url = str(pending.get("url") or "")
     lyrics = str(pending.get("lyrics") or "").strip()
-    if not _has_usable_persian_lyrics(lyrics):
+    lyrics_verified = bool(pending.get("lyrics_verified", False))
+    # Older pending jobs have no verification flag; re-check them instead of
+    # blindly publishing the plausible-looking transcript produced by old code.
+    if not lyrics_verified:
         audio_path = pending_path.parent / "audio.wav"
         if not audio_path.is_file():
-            _status(shortcode, source_url, "awaiting_metadata", "فایل صوتی برای استخراج دوباره متن پیدا نشد؛ فایل‌های آماده حفظ شده‌اند.")
+            _status(shortcode, source_url, "awaiting_metadata", "فایل صوتی برای بررسی دوباره متن پیدا نشد؛ فایل‌های آماده حفظ شده‌اند.")
             await msg.reply_text("فایل صوتی این کار پیدا نشد؛ اطلاعات آماده حذف نشده است.")
             raise ApplicationHandlerStop
-        await msg.reply_text("متن ذخیره‌شده قابل‌استفاده نبود؛ متن ترانه را دوباره از فایل صوتی استخراج می‌کنم...")
+        await msg.reply_text("متن قبلی تأیید نشده بود؛ بررسی دوباره و مقایسه دو مدل را انجام می‌دهم...")
         try:
-            lyrics = await asyncio.to_thread(_whisper_medium_transcribe, audio_path)
-            if not _has_usable_persian_lyrics(lyrics):
-                raise RuntimeError("استخراج دوباره متن ترانه معتبر نداد.")
+            lyrics = _clean_asr_lyrics(
+                await asyncio.to_thread(_whisper_medium_transcribe, audio_path)
+            )
+            lyrics_verified = (
+                lyrics != "متن ترانه هنوز تأیید نشده است"
+                and _has_usable_persian_lyrics(lyrics)
+            )
+            if not lyrics_verified:
+                lyrics = "متن ترانه هنوز تأیید نشده است"
             pending["lyrics"] = lyrics
+            pending["lyrics_verified"] = lyrics_verified
             pending_path.write_text(json.dumps(pending, ensure_ascii=False), encoding="utf-8")
         except Exception as exc:
-            _status(shortcode, source_url, "awaiting_metadata", "خطای استخراج متن: " + str(exc))
+            _status(shortcode, source_url, "awaiting_metadata", "خطای بررسی متن: " + str(exc))
             LOG.exception("Instagram lyrics recovery failed for %s", shortcode)
-            await msg.reply_text("استخراج متن ناموفق شد؛ فایل و اطلاعات محفوظ است. خطا: " + str(exc)[:500])
+            await msg.reply_text("بررسی متن ناموفق شد؛ فایل و اطلاعات محفوظ است. خطا: " + str(exc)[:500])
             raise ApplicationHandlerStop
 
     # Save the supplied metadata before contacting WordPress, so a network
