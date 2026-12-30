@@ -116,7 +116,7 @@ def _groq_fallback_transcribe(audio_path: Path, local_error: str) -> str:
 
 
 def _groq_fast_transcribe(audio_path: Path) -> str:
-    """Fast Groq Turbo ASR; split long audio and transcribe segments concurrently."""
+    """Transcribe short overlapping segments; preserve order and partial results."""
     from media_transcription import groq_transcribe_audio, merge_overlapping_text
 
     prompt = "ترانه فارسی محاوره‌ای؛ کلمات را دقیقاً همان‌طور که شنیده می‌شوند بنویس."
@@ -129,43 +129,71 @@ def _groq_fast_transcribe(audio_path: Path) -> str:
     except Exception:
         duration = 0.0
 
-    # Short Reels use one request. Long tracks are split into 90-second pieces
-    # with a 5-second overlap, then sent to Turbo in parallel.
-    if duration <= 100:
-        return groq_transcribe_audio(audio_path, prompt=prompt, model_override="whisper-large-v3-turbo").strip()
+    if duration <= 30:
+        return groq_transcribe_audio(
+            audio_path, prompt=prompt, model_override="whisper-large-v3-turbo"
+        ).strip()
 
     chunk_dir = audio_path.parent / "groq_turbo_chunks"
     chunk_dir.mkdir(parents=True, exist_ok=True)
     chunk_paths = []
-    step_seconds = 85
-    for index, start in enumerate(range(0, int(duration), step_seconds), start=1):
+    # 28-second windows with 3-second overlap help ASR focus on vocal phrases.
+    for index, start in enumerate(range(0, max(1, int(duration)), 25), start=1):
         output = chunk_dir / f"part_{index:03d}.wav"
         if not output.is_file() or output.stat().st_size < 1000:
             _run(
                 "ffmpeg", "-y", "-ss", str(start), "-i", str(audio_path),
-                "-t", "90", "-vn", "-ac", "1", "-ar", "16000",
+                "-t", "28", "-vn", "-ac", "1", "-ar", "16000",
                 "-c:a", "pcm_s16le", str(output), timeout=120
             )
         if output.is_file() and output.stat().st_size > 1000:
             chunk_paths.append(output)
 
     if not chunk_paths:
-        raise RuntimeError("تقسیم فایل صوتی برای استخراج سریع متن ناموفق بود.")
+        raise RuntimeError("تقسیم فایل صوتی برای استخراج متن ناموفق بود.")
 
     def transcribe(path):
         return groq_transcribe_audio(
             path, prompt=prompt, model_override="whisper-large-v3-turbo"
         ).strip()
 
-    workers = min(3, len(chunk_paths))
-    with ThreadPoolExecutor(max_workers=workers) as pool:
+    with ThreadPoolExecutor(max_workers=min(3, len(chunk_paths))) as pool:
         parts = list(pool.map(transcribe, chunk_paths))
-
-    parts = [part for part in parts if part]
-    if not parts:
+    usable = [part for part in parts if part.strip()]
+    if not usable:
         raise RuntimeError("مدل Turbo متنی استخراج نکرد.")
-    return merge_overlapping_text(parts)
+    merged = merge_overlapping_text(usable)
+    (audio_path.parent / "lyrics_groq_turbo_raw.txt").write_text(
+        "\n\n".join(parts), encoding="utf-8"
+    )
+    return merged
 
+
+def _enhance_audio_for_asr(audio_path: Path) -> Path:
+    """Create a vocal-focused normalized copy without modifying the source audio."""
+    enhanced = audio_path.parent / "audio_asr_enhanced.wav"
+    if enhanced.is_file() and enhanced.stat().st_size > 1000:
+        return enhanced
+    _run(
+        "ffmpeg", "-y", "-i", str(audio_path), "-vn", "-ac", "1", "-ar", "16000",
+        "-af", "highpass=f=90,lowpass=f=7800,dynaudnorm=f=150:g=12",
+        "-c:a", "pcm_s16le", str(enhanced), timeout=180,
+    )
+    if not enhanced.is_file() or enhanced.stat().st_size < 1000:
+        raise RuntimeError("ساخت نسخه تقویت‌شده صدا ناموفق بود.")
+    return enhanced
+
+
+def _save_asr_diagnostic(folder: Path, **outputs: str) -> None:
+    """Keep raw ASR attempts locally for troubleshooting; never publish them."""
+    try:
+        target = folder / "lyrics_asr_diagnostic.txt"
+        sections = []
+        for name, value in outputs.items():
+            sections.append(f"===== {name} =====\n{str(value or '')[:12000]}")
+        target.write_text("\n\n".join(sections) + "\n", encoding="utf-8")
+    except Exception:
+        LOG.exception("Could not save ASR diagnostic transcript")
 
 def _clean_asr_lyrics(text: str) -> str:
     """Remove standalone ASR labels accidentally wrapped around a transcript."""
@@ -230,85 +258,95 @@ def _whisper_small_fallback(audio_path: Path, reason: str) -> str:
 
 
 def _whisper_medium_transcribe(audio_path: Path) -> str:
-    """Prefer fast cloud ASR; retry bad Turbo labels with the full Whisper model."""
+    """Fast Persian ASR with short chunks, enhanced-audio retry and local fallback."""
     if not audio_path.is_file():
         raise RuntimeError(f"فایل صوتی پیدا نشد: {audio_path}")
 
-    groq_cache = audio_path.parent / "lyrics_groq.txt"
+    folder = audio_path.parent
+    groq_cache = folder / "lyrics_groq.txt"
     if groq_cache.is_file() and groq_cache.stat().st_size:
-        lyrics = _clean_asr_lyrics(groq_cache.read_text(encoding="utf-8", errors="replace"))
-        if _has_usable_persian_lyrics(lyrics):
-            (audio_path.parent / "lyrics.txt").write_text(lyrics + "\n", encoding="utf-8")
-            return lyrics
-        LOG.warning("Ignoring unusable cached Groq transcript for %s", audio_path.parent.name)
+        cached_text = _clean_asr_lyrics(groq_cache.read_text(encoding="utf-8", errors="replace"))
+        if _has_usable_persian_lyrics(cached_text):
+            (folder / "lyrics.txt").write_text(cached_text + "\n", encoding="utf-8")
+            return cached_text
 
-    # Groq is tried first by default to avoid waiting for the slow CPU-only
-    # Whisper Medium model on Android/Termux. Set INSTAGRAM_ASR_PROVIDER=local
-    # to explicitly prefer local processing.
     provider = os.getenv("INSTAGRAM_ASR_PROVIDER", "groq").strip().lower()
+    raw_turbo = ""
+    raw_large = ""
+    raw_enhanced = ""
+    raw_local = ""
+    errors = []
+
     if provider != "local":
         try:
             if not os.getenv("GROQ_API_KEY", "").strip():
                 raise RuntimeError("کلید Groq تنظیم نشده است.")
-            lyrics = _clean_asr_lyrics(_groq_fast_transcribe(audio_path))
-            if not _has_usable_persian_lyrics(lyrics):
-                LOG.warning("Turbo ASR returned unusable Persian lyrics; trying Groq Large V3 for %s", audio_path.parent.name)
-                from media_transcription import groq_transcribe_audio
-                lyrics = _clean_asr_lyrics(groq_transcribe_audio(
-                    audio_path,
-                    prompt="صدای خوانندگی و ترانه فارسی است. تمام کلمات خوانده‌شده را دقیق بنویس؛ اگر بی‌کلام است متن نساز.",
-                    model_override="whisper-large-v3",
-                ))
-            if not _has_usable_persian_lyrics(lyrics):
-                raise RuntimeError("Groq متن ترانه فارسی قابل‌استفاده استخراج نکرد.")
-            groq_cache.write_text(lyrics + "\n", encoding="utf-8")
-            (audio_path.parent / "lyrics.txt").write_text(lyrics + "\n", encoding="utf-8")
-            return lyrics
-        except Exception as exc:
-            LOG.warning("Groq ASR failed or returned a label; switching to fast local Small/Base: %s", exc)
-            try:
-                lyrics = _whisper_small_fallback(audio_path, str(exc))
-                LOG.info("Fast local Persian ASR fallback succeeded for %s", audio_path.parent.name)
+
+            raw_turbo = _groq_fast_transcribe(audio_path)
+            lyrics = _clean_asr_lyrics(raw_turbo)
+            if _has_usable_persian_lyrics(lyrics):
+                groq_cache.write_text(lyrics + "\n", encoding="utf-8")
+                (folder / "lyrics.txt").write_text(lyrics + "\n", encoding="utf-8")
                 return lyrics
-            except Exception as local_exc:
-                LOG.exception("Fast local Small/Base ASR fallback failed")
-                raise RuntimeError(
-                    "استخراج سریع Groq و مدل پشتیبان سریع محلی ناموفق بود. "
-                    "مدل Medium اجرا نشد. جزئیات: " + str(local_exc)[:600]
-                ) from local_exc
 
-    cached = audio_path.parent / "lyrics_whisper_medium.txt"
-    if cached.is_file() and cached.stat().st_size:
-        lyrics = _clean_asr_lyrics(cached.read_text(encoding="utf-8", errors="replace"))
-        if _has_usable_persian_lyrics(lyrics):
-            (audio_path.parent / "lyrics.txt").write_text(lyrics + "\n", encoding="utf-8")
-            return lyrics
-        LOG.warning("Ignoring unusable cached local transcript for %s", audio_path.parent.name)
+            from media_transcription import groq_transcribe_audio
+            raw_large = groq_transcribe_audio(
+                audio_path,
+                prompt="صدای خوانندگی و ترانه فارسی است. تمام کلمات خوانده‌شده را دقیق بنویس؛ اگر بی‌کلام است متن نساز.",
+                model_override="whisper-large-v3",
+            )
+            lyrics = _clean_asr_lyrics(raw_large)
+            if _has_usable_persian_lyrics(lyrics):
+                groq_cache.write_text(lyrics + "\n", encoding="utf-8")
+                (folder / "lyrics.txt").write_text(lyrics + "\n", encoding="utf-8")
+                return lyrics
 
-    whisper = Path.home() / "whisper.cpp" / "build" / "bin" / "whisper-cli"
-    model = Path.home() / "whisper.cpp" / "models" / "ggml-medium.bin"
-    if not whisper.is_file() or not model.is_file():
-        reason = f"موتور/مدل محلی Whisper پیدا نشد: {whisper} / {model}"
-        return _groq_fallback_transcribe(audio_path, reason)
+            # Only pay for a second audio pass after the original signal failed.
+            enhanced = _enhance_audio_for_asr(audio_path)
+            raw_enhanced = groq_transcribe_audio(
+                enhanced,
+                prompt="این فایل صدای خوانندگی فارسی است؛ کلمات خوانده‌شده را دقیق و به خط فارسی بنویس.",
+                model_override="whisper-large-v3",
+            )
+            lyrics = _clean_asr_lyrics(raw_enhanced)
+            if _has_usable_persian_lyrics(lyrics):
+                groq_cache.write_text(lyrics + "\n", encoding="utf-8")
+                (folder / "lyrics.txt").write_text(lyrics + "\n", encoding="utf-8")
+                return lyrics
 
-    output_prefix = audio_path.parent / "lyrics_whisper_medium"
-    output_txt = Path(str(output_prefix) + ".txt")
+            raise RuntimeError("Groq از صدای اصلی و تقویت‌شده متن فارسی قابل‌استفاده استخراج نکرد.")
+        except Exception as exc:
+            errors.append("Groq: " + str(exc)[:700])
+            LOG.warning("Cloud Persian ASR failed; trying fast local fallback: %s", exc)
+
+    # Keep local processing bounded: Small first, Base if Small is not installed.
     try:
-        _run(
-            str(whisper), "--no-gpu", "-m", str(model), "-f", str(audio_path),
-            "-l", "fa", "-t", "4", "--prompt",
-            "ترانه فارسی محاوره‌ای؛ کلمات را دقیقاً همان‌طور که شنیده می‌شوند بنویس. چیزی حدس نزن.",
-            "-otxt", "-of", str(output_prefix), "-np", timeout=900,
+        try:
+            raw_local = _whisper_small_fallback(audio_path, "; ".join(errors) or "درخواست پردازش محلی")
+        except Exception as first_local_error:
+            errors.append("Whisper original: " + str(first_local_error)[:500])
+            enhanced = _enhance_audio_for_asr(audio_path)
+            raw_local = _whisper_small_fallback(enhanced, "صدای اصلی نتیجه نداد")
+        lyrics = _clean_asr_lyrics(raw_local)
+        if not _has_usable_persian_lyrics(lyrics):
+            raise RuntimeError("مدل سریع محلی متن فارسی قابل‌استفاده استخراج نکرد.")
+        (folder / "lyrics.txt").write_text(lyrics + "\n", encoding="utf-8")
+        return lyrics
+    except Exception as local_error:
+        errors.append("Whisper local: " + str(local_error)[:700])
+        _save_asr_diagnostic(
+            folder,
+            groq_turbo=raw_turbo,
+            groq_large=raw_large,
+            groq_enhanced=raw_enhanced,
+            local_whisper=raw_local,
+            errors="\n".join(errors),
         )
-    except Exception as exc:
-        return _groq_fallback_transcribe(audio_path, str(exc))
-    if not output_txt.is_file():
-        return _groq_fallback_transcribe(audio_path, "فایل متن خروجی Whisper ساخته نشد.")
-    lyrics = _clean_asr_lyrics(output_txt.read_text(encoding="utf-8", errors="replace"))
-    if not lyrics:
-        return _groq_fallback_transcribe(audio_path, "Whisper متن قابل‌استفاده‌ای استخراج نکرد.")
-    (audio_path.parent / "lyrics.txt").write_text(lyrics + "\n", encoding="utf-8")
-    return lyrics
+        LOG.exception("All fast Persian ASR attempts failed")
+        raise RuntimeError(
+            "استخراج سریع متن ترانه ناموفق بود؛ خروجی خام برای بررسی در پوشه همین کار ذخیره شد. "
+            + " | ".join(errors)[:1000]
+        ) from local_error
 
 def _yt_dlp_base() -> list[str]:
     """Find yt-dlp as a Termux executable or fall back to the installed Python module."""
