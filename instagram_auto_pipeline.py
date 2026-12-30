@@ -261,8 +261,8 @@ def _whisper_medium_transcribe(audio_path: Path) -> str:
                 ))
             if not _has_usable_persian_lyrics(lyrics):
                 raise RuntimeError("Groq متن ترانه فارسی قابل‌استفاده استخراج نکرد.")
-            groq_cache.write_text(lyrics + "\\n", encoding="utf-8")
-            (audio_path.parent / "lyrics.txt").write_text(lyrics + "\\n", encoding="utf-8")
+            groq_cache.write_text(lyrics + "\n", encoding="utf-8")
+            (audio_path.parent / "lyrics.txt").write_text(lyrics + "\n", encoding="utf-8")
             return lyrics
         except Exception as exc:
             LOG.warning("Groq ASR failed or returned a label; switching to fast local Small/Base: %s", exc)
