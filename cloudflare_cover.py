@@ -13,6 +13,7 @@ UPLOAD_DIR = BASE_DIR / "uploads"
 
 load_dotenv(BASE_DIR / ".env")
 
+
 def choose_emotional_word(text):
     text = (text or "").lower()
 
@@ -47,30 +48,41 @@ def generate_song_cover(title, lyrics="", category="موسیقی"):
         for value in (title, lyrics[:1200], category)
     )
     emotional_word = choose_emotional_word(song_context)
+
+    # Every cover must show exactly two clearly visible adults. Their styling,
+    # expressions, pose and environment follow the song's emotional direction.
     mood_scenes = {
-        "Loneliness": "a solitary figure in a spacious quiet landscape, intimate distance and soft mist",
-        "Memories": "a nostalgic warm-lit street with subtle film-like atmosphere and distant silhouettes",
-        "Goodbye": "an empty road fading toward the horizon at twilight, cinematic sense of departure",
-        "Silence": "a peaceful minimal landscape under soft moonlight, still water and gentle fog",
-        "Tears": "rain on a window overlooking glowing city lights, intimate emotional photography",
-        "Longing": "a person looking toward a faraway horizon at blue hour, delicate warm light",
-        "Midnight": "a beautiful moonlit city skyline with luminous windows and deep blue atmosphere",
-        "Heartbreak": "a lone figure beneath dramatic sunset light, expressive but elegant cinematic framing",
-        "Eternity": "two distant silhouettes beneath a glowing golden-hour sky, tender romantic atmosphere",
-        "Melancholy": "a beautiful atmospheric landscape with soft light, depth and restrained emotion",
+        "Loneliness": "two adults sharing a quiet but emotionally distant moment in a spacious landscape, subtle separation and soft mist",
+        "Memories": "two adults seen together on a nostalgic warm-lit street, gentle expressions and a timeless film atmosphere",
+        "Goodbye": "two adults at a respectful distance on a road at twilight, a tender farewell mood without melodrama",
+        "Silence": "two adults sitting peacefully beside still water under soft moonlight, quiet expressions and gentle fog",
+        "Tears": "two adults near a rain-streaked window overlooking glowing city lights, intimate and reflective mood",
+        "Longing": "two adults looking toward a faraway horizon at blue hour, tender expressions and delicate warm light",
+        "Midnight": "two adults together on a beautiful moonlit rooftop with a luminous city skyline, deep blue atmosphere",
+        "Heartbreak": "two adults in a cinematic sunset scene, emotionally expressive yet elegant and respectful framing",
+        "Eternity": "two adults sharing a tender romantic moment beneath a glowing golden-hour sky, natural and understated",
+        "Melancholy": "two adults in a beautiful atmospheric landscape, subtle emotion, soft light and cinematic depth",
     }
     scene = mood_scenes.get(emotional_word, mood_scenes["Melancholy"])
     prompt = (
-        "Create a beautiful premium music-album cover inspired by this song: "
+        "Create a beautiful premium square music-cover photograph inspired by this song: "
         + str(title or "Persian music") + ". Emotional theme: " + emotional_word + ". "
-        "Visual scene direction: " + scene + ". "
+        "Scene direction: " + scene + ". "
+        "Show EXACTLY TWO clearly visible adult people as the main subjects; both people "
+        "must be recognizable in the composition, naturally posed, with expressions and "
+        "wardrobe that fit the song's mood. Their relationship may be romantic, friendly, "
+        "or emotionally distant according to the song; do not force romance when it does "
+        "not fit. Both must be fully clothed in tasteful, culturally respectful, non-explicit "
+        "attire. No nudity, sexualization, suggestive posing, violence or disturbing imagery. "
         "Use the supplied lyric meaning only as emotional context; do not depict written lyrics. "
         "Square 1:1 composition, high-end cinematic photography, realistic details, "
-        "beautiful balanced colors, clear focal subject, refined lighting, "
-        "rich but not overly dark shadows, subtle warm highlights, natural atmosphere. "
-        "Make each cover visually distinct and elegant; avoid generic stock-photo appearance. "
-        "Absolutely NO text, NO letters, NO words, NO typography, "
-        "NO logos, NO signatures, NO watermark, NO symbols resembling text."
+        "beautiful balanced colors, clear focal subjects, refined lighting, rich but not "
+        "overly dark shadows, subtle warm highlights and natural atmosphere. "
+        "Make each cover visually distinct, polished and emotionally compelling; avoid "
+        "generic stock-photo appearance. Leave a little clean space near the lower edge "
+        "for a small website address to be added afterward. "
+        "Do not generate any text, letters, words, typography, logos, signatures, "
+        "watermarks, captions or symbols resembling text."
     )
 
     endpoint = (
