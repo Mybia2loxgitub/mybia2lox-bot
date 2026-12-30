@@ -869,8 +869,29 @@ async def handle_instagram_auto_link(update, context) -> None:
                 shortcode = _shortcode(url)
             except ValueError as exc:
                 await msg.reply_text(str(exc)); return
+    # Recover only genuinely abandoned processing records. Never reset published
+    # or awaiting-metadata jobs, and never overwrite a saved pending publication.
     with _db() as conn:
-        old = conn.execute("SELECT status FROM jobs WHERE shortcode=?", (shortcode,)).fetchone()
+        old = conn.execute(
+            "SELECT status, updated_at FROM jobs WHERE shortcode=?", (shortcode,)
+        ).fetchone()
+        if (
+            old and old[0] == "processing"
+            and int(old[1] or 0) < int(time.time()) - 7200
+            and not (WORK_DIR / shortcode / "pending_publish.json").is_file()
+        ):
+            recovered = conn.execute(
+                "UPDATE jobs SET status='queued', detail='Recovered stale Telegram/Instagram processing on resubmission', updated_at=?, next_retry_at=0 "
+                "WHERE shortcode=? AND status='processing' AND updated_at=?",
+                (int(time.time()), shortcode, int(old[1] or 0)),
+            )
+            if recovered.rowcount == 1:
+                LOG.warning("Recovered stale processing job on resubmission: %s", shortcode)
+                old = None
+            else:
+                old = conn.execute(
+                    "SELECT status, updated_at FROM jobs WHERE shortcode=?", (shortcode,)
+                ).fetchone()
     if old and old[0] == "published":
         await msg.reply_text("این لینک قبلاً منتشر شده؛ برای جلوگیری از پست تکراری رد شد."); return
     if old and (
