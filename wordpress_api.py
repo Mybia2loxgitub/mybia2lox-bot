@@ -190,7 +190,7 @@ def publish_wordpress_post(
     if not lyrics_unverified and (
         not lyrics
         or normalized_lyrics in placeholder_lyrics
-        or not re.search(r"[\\u0600-\\u06FF]", lyrics)
+        or not re.search(r"[\u0600-\u06FF]", lyrics)
     ):
         lyrics_unverified = True
         lyrics = "متن ترانه هنوز تأیید نشده است"
