@@ -42,23 +42,33 @@ def generate_song_cover(title, lyrics="", category="موسیقی"):
     if not account_id or not api_token:
         raise RuntimeError("تنظیمات Cloudflare در فایل env کامل نیست.")
 
-    emotional_word = choose_emotional_word(
-        f"{title or ''} {lyrics or ''}"
+    song_context = " ".join(
+        " ".join(str(value or "").replace("\\n", " ").split())
+        for value in (title, lyrics[:1200], category)
     )
-
+    emotional_word = choose_emotional_word(song_context)
+    mood_scenes = {
+        "Loneliness": "a solitary figure in a spacious quiet landscape, intimate distance and soft mist",
+        "Memories": "a nostalgic warm-lit street with subtle film-like atmosphere and distant silhouettes",
+        "Goodbye": "an empty road fading toward the horizon at twilight, cinematic sense of departure",
+        "Silence": "a peaceful minimal landscape under soft moonlight, still water and gentle fog",
+        "Tears": "rain on a window overlooking glowing city lights, intimate emotional photography",
+        "Longing": "a person looking toward a faraway horizon at blue hour, delicate warm light",
+        "Midnight": "a beautiful moonlit city skyline with luminous windows and deep blue atmosphere",
+        "Heartbreak": "a lone figure beneath dramatic sunset light, expressive but elegant cinematic framing",
+        "Eternity": "two distant silhouettes beneath a glowing golden-hour sky, tender romantic atmosphere",
+        "Melancholy": "a beautiful atmospheric landscape with soft light, depth and restrained emotion",
+    }
+    scene = mood_scenes.get(emotional_word, mood_scenes["Melancholy"])
     prompt = (
-        "Create a premium, cinematic and emotionally expressive music cover "
-        "photograph in a square 1:1 album-art composition. "
-        "Use a dark, moody, emotionally rich cinematic atmosphere with "
-        "deep navy, charcoal, muted blue and subtle warm highlights. "
-        "Use realistic high-end photography, natural human emotion, "
-        "rainy streets, night city lights, moonlight, mist or atmospheric "
-        "landscapes when appropriate to the song mood. Keep the subject "
-        "clear and composition elegant, with cinematic depth and refined "
-        "lighting rather than crushed blacks. Vary the scene and subject "
-        "for every song; do not reuse a generic template. "
-        "A single person or distant figures may appear naturally. "
-        "Square album artwork, photorealistic and emotionally expressive. "
+        "Create a beautiful premium music-album cover inspired by this song: "
+        + str(title or "Persian music") + ". Emotional theme: " + emotional_word + ". "
+        "Visual scene direction: " + scene + ". "
+        "Use the supplied lyric meaning only as emotional context; do not depict written lyrics. "
+        "Square 1:1 composition, high-end cinematic photography, realistic details, "
+        "beautiful balanced colors, clear focal subject, refined lighting, "
+        "rich but not overly dark shadows, subtle warm highlights, natural atmosphere. "
+        "Make each cover visually distinct and elegant; avoid generic stock-photo appearance. "
         "Absolutely NO text, NO letters, NO words, NO typography, "
         "NO logos, NO signatures, NO watermark, NO symbols resembling text."
     )
