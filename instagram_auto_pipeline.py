@@ -354,23 +354,35 @@ def _whisper_medium_transcribe(audio_path: Path) -> str:
             errors="\n".join(errors),
         )
 
-        # Require all three independent attempts to agree. A plausible sentence
-        # or agreement between only two models is not enough for published lyrics.
-        if not best or minimum_agreement < 0.72:
-            LOG.warning(
-                "Persian lyric three-way consensus too low; withholding lyrics "
-                "(minimum_pair_score=%.3f, usable=%s)",
-                minimum_agreement,
-                len(usable),
-            )
+        # Preserve the best actual ASR output even when three-way consensus
+        # is incomplete. A single conservative text-cleanup pass can use the
+        # independent outputs as evidence; never invent missing words.
+        if not usable:
+            LOG.warning("No usable Persian ASR candidate; keeping lyrics unavailable")
             return "متن ترانه هنوز تأیید نشده است"
 
-        # Prefer the large-v3 transcript when it belongs to the agreeing pair.
-        pair = [best[1], best[2]]
-        chosen = next(
-            (value for name, value in pair if name in {"large_v3", "enhanced_large_v3"}),
-            pair[0][1],
-        )
+        if best:
+            pair = [best[1], best[2]]
+            chosen = next(
+                (value for name, value in pair if name in {"large_v3", "enhanced_large_v3"}),
+                pair[0][1],
+            )
+            reference = next((value for name, value in pair if value != chosen), "")
+        else:
+            chosen = next(
+                (value for name, value in usable if name in {"large_v3", "enhanced_large_v3"}),
+                usable[0][1],
+            )
+            reference = next((value for name, value in usable if value != chosen), "")
+
+        if reference:
+            try:
+                from media_transcription import correct_persian_text
+                cleaned = correct_persian_text(chosen, reference)
+                if cleaned and _has_usable_persian_lyrics(cleaned):
+                    chosen = cleaned
+            except Exception:
+                LOG.exception("Conservative Persian lyric cleanup failed; keeping best ASR text")
         chosen = _clean_asr_lyrics(chosen)
         (folder / "lyrics.txt").write_text(chosen + "\n", encoding="utf-8")
         (folder / "lyrics_groq.txt").write_text(chosen + "\n", encoding="utf-8")
@@ -1031,8 +1043,7 @@ async def handle_instagram_auto_link(update, context) -> None:
             lyrics != "متن ترانه هنوز تأیید نشده است"
             and _has_usable_persian_lyrics(lyrics)
         )
-        if not lyrics_verified and lyrics != "متن ترانه هنوز تأیید نشده است":
-            lyrics = "متن ترانه هنوز تأیید نشده است"
+        # متن ناقص اما قابل‌خواندن را حفظ می‌کنیم؛ کیفیت پایین نباید انتشار را متوقف کند.
         title = f"دانلود آهنگ {song} از {artist}" if artist else f"دانلود آهنگ {song}"
         category = "موسیقی"
         preview_path = job_dir / "preview_30s.mp3"
