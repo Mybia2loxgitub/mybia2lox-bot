@@ -43,7 +43,7 @@ def generate_song_cover(title, lyrics="", category="موسیقی"):
         raise RuntimeError("تنظیمات Cloudflare در فایل env کامل نیست.")
 
     song_context = " ".join(
-        " ".join(str(value or "").replace("\\n", " ").split())
+        " ".join(str(value or "").replace("\n", " ").split())
         for value in (title, lyrics[:1200], category)
     )
     emotional_word = choose_emotional_word(song_context)
