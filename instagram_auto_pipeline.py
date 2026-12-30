@@ -685,9 +685,9 @@ async def retry_queued_instagram_jobs(context) -> None:
                 (now, now - 1800),
             )
             conn.execute(
-                "UPDATE jobs SET status='queued', detail='Recovered interrupted processing', updated_at=? "
+                "UPDATE jobs SET status='queued', detail='Recovered interrupted processing', updated_at=?, next_retry_at=? "
                 "WHERE status='processing' AND updated_at < ?",
-                (now, now - 1200),
+                (now, now, now - 1200),
             )
             rows = conn.execute(
                 "SELECT shortcode, url, attempts, updated_at, next_retry_at FROM jobs "
