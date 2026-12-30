@@ -309,22 +309,22 @@ def _whisper_medium_transcribe(audio_path: Path) -> str:
         ]
         score = agreement(raw_turbo, raw_large)
 
-        # Only spend the enhanced-audio pass when the first two recognizers disagree.
-        if score < 0.72:
-            try:
-                enhanced = _enhance_audio_for_asr(audio_path)
-                raw_enhanced = groq_transcribe_audio(
-                    enhanced,
-                    prompt=(
-                        "صدای خوانندگی فارسی است؛ واژه‌های شنیده‌شده را دقیق و به خط فارسی "
-                        "بنویس. متن را حدس نزن و چیزی اضافه نکن."
-                    ),
-                    model_override="whisper-large-v3",
-                )
-                candidates.append(("enhanced_large_v3", raw_enhanced))
-            except Exception as exc:
-                errors.append("enhanced: " + str(exc)[:500])
-                LOG.warning("Enhanced Persian ASR retry failed: %s", exc)
+        # Always run an independent pass on vocal-enhanced audio. Two recognizers
+        # can agree on the same wrong words in fast Persian singing.
+        try:
+            enhanced = _enhance_audio_for_asr(audio_path)
+            raw_enhanced = groq_transcribe_audio(
+                enhanced,
+                prompt=(
+                    "صدای خوانندگی فارسی و سریع است؛ واژه‌های واقعاً شنیده‌شده را "
+                    "دقیق و به ترتیب بنویس. کلمات را حدس نزن و چیزی اضافه نکن."
+                ),
+                model_override="whisper-large-v3",
+            )
+            candidates.append(("enhanced_large_v3", raw_enhanced))
+        except Exception as exc:
+            errors.append("enhanced: " + str(exc)[:500])
+            LOG.warning("Enhanced Persian ASR retry failed: %s", exc)
 
         usable = [
             (name, _clean_asr_lyrics(text))
@@ -340,22 +340,30 @@ def _whisper_medium_transcribe(audio_path: Path) -> str:
                     usable[j],
                 ))
         best = max(pair_results, key=lambda item: item[0], default=None)
+        minimum_agreement = (
+            min(item[0] for item in pair_results)
+            if len(usable) == 3 and len(pair_results) == 3
+            else 0.0
+        )
 
         _save_asr_diagnostic(
             folder,
             groq_turbo=raw_turbo,
             groq_large_v3=raw_large,
             groq_enhanced_large_v3=raw_enhanced,
-            consensus_score=f"{best[0]:.3f}" if best else "0.000",
+            best_pair_score=f"{best[0]:.3f}" if best else "0.000",
+            minimum_three_way_score=f"{minimum_agreement:.3f}",
             errors="\n".join(errors),
         )
 
-        # A low-confidence transcript must never be shown as full lyrics.
-        # The post itself can still proceed; WordPress displays a neutral notice.
-        if not best or best[0] < 0.72:
+        # Require all three independent attempts to agree. A plausible sentence
+        # or agreement between only two models is not enough for published lyrics.
+        if not best or minimum_agreement < 0.72:
             LOG.warning(
-                "Persian lyric consensus too low; withholding lyrics (score=%.3f)",
-                best[0] if best else 0.0,
+                "Persian lyric three-way consensus too low; withholding lyrics "
+                "(minimum_pair_score=%.3f, usable=%s)",
+                minimum_agreement,
+                len(usable),
             )
             return "متن ترانه هنوز تأیید نشده است"
 
