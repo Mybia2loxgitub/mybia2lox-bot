@@ -904,13 +904,16 @@ async def handle_instagram_auto_link(update, context) -> None:
             json.dumps(pending, ensure_ascii=False), encoding="utf-8"
         )
         _status(shortcode, url, "awaiting_metadata", "منتظر نام خواننده و آهنگ از مدیر")
-        await status_msg.edit_text(
+        prompt_msg = await status_msg.edit_text(
             "✅ آماده‌سازی پست تمام شد؛ هنوز در سایت منتشر نشده است.\n\n"
-            "لطفاً این دو خط را تکمیل و ارسال کن؛ هیچ مقدار پیش‌فرضی وجود ندارد:\n"
+            f"کد این فایل: {shortcode}\n"
+            "لطفاً با Reply به همین پیام، این دو خط را یکجا بفرست:\n"
             "نام خواننده: \n"
             "نام آهنگ: \n\n"
-            "اگر نام خواننده مشخص نیست، خط اول را خالی بگذار؛ نام آهنگ لازم است."
+            "اگر چند فایل منتظر نام هستند، حتماً به پیام همین فایل پاسخ بده."
         )
+        pending["metadata_prompt_message_id"] = int(getattr(prompt_msg, "message_id", 0) or 0)
+        pending_path.write_text(json.dumps(pending, ensure_ascii=False), encoding="utf-8")
     except Exception as exc:
         LOG.exception("Instagram pipeline failed for %s", shortcode)
         retry_after = exc.retry_after if isinstance(exc, InstagramRateLimitError) else 0
@@ -937,37 +940,70 @@ async def handle_instagram_auto_link(update, context) -> None:
         pass
 
 async def handle_instagram_metadata_reply(update, context) -> None:
-    """Accept the admin's final artist/song names and publish the prepared post."""
+    """Safely match artist/song replies to the exact pending media job."""
     msg, user = update.effective_message, update.effective_user
     admin_id = os.getenv("ADMIN_USER_ID", "").strip()
     if not msg or not user or not admin_id or str(user.id) != admin_id:
         return
 
-    candidates = sorted(
-        WORK_DIR.glob("*/pending_publish.json"),
-        key=lambda p: p.stat().st_mtime,
-        reverse=True,
-    )
-    pending_path = None
-    pending = None
-    for candidate in candidates:
+    raw = (msg.text or "").strip()
+    if not raw or INSTAGRAM_RE.search(raw):
+        return
+
+    from telegram.ext import ApplicationHandlerStop
+
+    candidates = []
+    for candidate in WORK_DIR.glob("*/pending_publish.json"):
         try:
             item = json.loads(candidate.read_text(encoding="utf-8"))
             if int(item.get("chat_id") or 0) == int(user.id):
-                pending_path, pending = candidate, item
-                break
+                candidates.append((candidate, item))
         except Exception:
-            LOG.warning("Could not read pending Instagram metadata: %s", candidate)
+            LOG.exception("Could not read pending Instagram metadata: %s", candidate)
 
-    if pending_path is None:
+    if not candidates:
         return
 
-    raw = (msg.text or "").strip()
-    # Do not mistake a new Instagram URL for a metadata reply when another
-    # job is waiting for its artist/song details.
-    if INSTAGRAM_RE.search(raw):
-        return
-    # Accept the new labeled two-line format; keep the old formats compatible.
+    # Prefer an explicit reply to the bot's per-job metadata prompt.
+    replied = getattr(msg, "reply_to_message", None)
+    reply_id = int(getattr(replied, "message_id", 0) or 0)
+    selected = [
+        pair for pair in candidates
+        if reply_id and int(pair[1].get("metadata_prompt_message_id") or 0) == reply_id
+    ]
+
+    # Also accept an explicit shortcode, e.g. "کد: DgHcNChtEDu".
+    code_match = re.search(r"(?im)^\s*(?:کد|code)\s*[:：-]\s*([A-Za-z0-9_-]+)\s*$", raw)
+    if not selected and code_match:
+        code = code_match.group(1)
+        selected = [
+            pair for pair in candidates
+            if str(pair[1].get("shortcode") or pair[0].parent.name) == code
+        ]
+        raw = re.sub(r"(?im)^\s*(?:کد|code)\s*[:：-]\s*[A-Za-z0-9_-]+\s*$", "", raw).strip()
+
+    # Backward compatibility: a single pending job is unambiguous.
+    if not selected and len(candidates) == 1:
+        selected = candidates
+
+    if not selected:
+        # Never attach a name to an arbitrary "latest" job when several are pending.
+        codes = [str(item.get("shortcode") or path.parent.name) for path, item in candidates]
+        await msg.reply_text(
+            "چند فایل آماده انتشار منتظر نام هستند و برای جلوگیری از انتشار اشتباه، "
+            "باید مشخص کنی نام‌ها مربوط به کدام فایل است.\n"
+            "به پیام آماده‌سازی همان فایل Reply کن یا این قالب را بفرست:\n"
+            "کد: " + codes[0] + "\n"
+            "نام خواننده: ...\nنام آهنگ: ..."
+        )
+        raise ApplicationHandlerStop
+
+    if len(selected) != 1:
+        await msg.reply_text("برای این پاسخ بیش از یک فایل پیدا شد؛ لطفاً فقط به پیام آماده‌سازی همان فایل Reply کن.")
+        raise ApplicationHandlerStop
+
+    pending_path, pending = selected[0]
+
     artist = song = ""
     labeled_artist = re.search(r"(?im)^\s*(?:نام\s*)?خواننده\s*[:：-]\s*(.*?)\s*$", raw)
     labeled_song = re.search(r"(?im)^\s*(?:نام\s*)?آهنگ\s*[:：-]\s*(.*?)\s*$", raw)
@@ -977,17 +1013,84 @@ async def handle_instagram_metadata_reply(update, context) -> None:
         artist, song = [part.strip() for part in raw.split("|", 1)]
     else:
         parts = [part.strip() for part in raw.splitlines() if part.strip()]
-        artist, song = (parts[0], parts[1]) if len(parts) >= 2 else ("", parts[0] if parts else "")
+        if len(parts) >= 2:
+            artist, song = parts[0], parts[1]
+        elif len(parts) == 1 and (reply_id or len(candidates) == 1):
+            song = parts[0]
 
-    from telegram.ext import ApplicationHandlerStop
     if not song:
         await msg.reply_text(
-            "نام آهنگ لازم است؛ نام خواننده اختیاری است. این دو خط را بدون مقدار نمونه بفرست:\n"
-            "نام خواننده: \n"
-            "نام آهنگ: \n"
-            "اگر خواننده مشخص نیست، خط اول را خالی بگذار."
+            "نام آهنگ لازم است؛ نام خواننده اختیاری است. این دو خط را یکجا بفرست:\n"
+            "نام خواننده: ...\nنام آهنگ: ..."
         )
         raise ApplicationHandlerStop
+
+    shortcode = str(pending.get("shortcode") or pending_path.parent.name)
+    source_url = str(pending.get("url") or "")
+    lyrics = str(pending.get("lyrics") or "").strip()
+    if not _has_usable_persian_lyrics(lyrics):
+        audio_path = pending_path.parent / "audio.wav"
+        if not audio_path.is_file():
+            _status(shortcode, source_url, "awaiting_metadata", "فایل صوتی برای استخراج دوباره متن پیدا نشد؛ فایل‌های آماده حفظ شده‌اند.")
+            await msg.reply_text("فایل صوتی این کار پیدا نشد؛ اطلاعات آماده حذف نشده است.")
+            raise ApplicationHandlerStop
+        await msg.reply_text("متن ذخیره‌شده قابل‌استفاده نبود؛ متن ترانه را دوباره از فایل صوتی استخراج می‌کنم...")
+        try:
+            lyrics = await asyncio.to_thread(_whisper_medium_transcribe, audio_path)
+            if not _has_usable_persian_lyrics(lyrics):
+                raise RuntimeError("استخراج دوباره متن ترانه معتبر نداد.")
+            pending["lyrics"] = lyrics
+            pending_path.write_text(json.dumps(pending, ensure_ascii=False), encoding="utf-8")
+        except Exception as exc:
+            _status(shortcode, source_url, "awaiting_metadata", "خطای استخراج متن: " + str(exc))
+            LOG.exception("Instagram lyrics recovery failed for %s", shortcode)
+            await msg.reply_text("استخراج متن ناموفق شد؛ فایل و اطلاعات محفوظ است. خطا: " + str(exc)[:500])
+            raise ApplicationHandlerStop
+
+    # Save the supplied metadata before contacting WordPress, so a network
+    # failure never loses the administrator's artist/song response.
+    pending["artist"] = artist
+    pending["song"] = song
+    pending["metadata_received_at"] = int(time.time())
+    pending_path.write_text(json.dumps(pending, ensure_ascii=False), encoding="utf-8")
+
+    title = f"دانلود آهنگ {song} از {artist}" if artist else f"دانلود آهنگ {song}"
+    try:
+        from wordpress_api import publish_wordpress_post
+        post_url = await asyncio.to_thread(
+            publish_wordpress_post,
+            title, source_url, artist, lyrics,
+            str(pending.get("preview_url") or ""),
+            str(pending.get("cover_url") or ""),
+            shortcode,
+            cover_media_id=int(pending.get("cover_media_id") or 0),
+            artist=artist, song_name=song,
+        )
+        if not post_url:
+            raise RuntimeError("وردپرس لینک پست منتشرشده را برنگرداند.")
+        _status(shortcode, source_url, "published", str(post_url))
+        pending_path.unlink(missing_ok=True)
+        confirmation_lines = [
+            "✅ اطلاعات ثبت شد و پست منتشر شد.",
+            f"🎵 آهنگ: {song}",
+        ]
+        if artist:
+            confirmation_lines.extend([
+                f"🎤 خواننده: {artist}",
+                f"📂 دسته‌بندی خواننده: {artist}",
+            ])
+        confirmation_lines.append(f"🌐 {post_url}")
+        await msg.reply_text("\n".join(confirmation_lines))
+    except Exception as exc:
+        _status(shortcode, source_url, "awaiting_metadata", "اطلاعات نام‌ها ذخیره شد؛ انتشار وردپرس ناموفق بود: " + str(exc))
+        LOG.exception("Instagram WordPress publish failed after metadata confirmation")
+        await msg.reply_text(
+            "⚠️ نام خواننده و آهنگ ذخیره شد، اما انتشار وردپرس ناموفق بود. "
+            "فایل و اطلاعات آماده محفوظ است و پست تکراری ساخته نمی‌شود.\n\n"
+            + str(exc)[:700]
+        )
+    raise ApplicationHandlerStop
+
 
     shortcode = str(pending.get("shortcode") or pending_path.parent.name)
     source_url = str(pending.get("url") or "")
