@@ -651,82 +651,57 @@ async def transcribe_media(msg, context):
         preferred_text = raw_small
         comparison_text = ""
 
-        # تشخیص دوم فقط برای متن‌های مشکوک اجرا می‌شود.
-        # Short transcripts from a music clip are often hallucinated fragments.
-        # Verify them independently before allowing them into a publishable post.
-        transcript_word_count = len(
-            re.findall(r"[\u0600-\u06FF]+", preferred_text)
-        )
-        suspicious_short_result = duration >= 18 and transcript_word_count <= 4
+        # Always obtain an independent second ASR transcript for sung Persian audio.
+        # A single Whisper result is not reliable enough to publish as complete lyrics.
+        log.info("Running independent second-pass Persian lyric transcription.")
+        try:
+            await status.edit_text(
+                "🔎 بررسی دوم برای افزایش دقت متن ترانه..."
+            )
+            second_semaphore = asyncio.Semaphore(GROQ_MAX_CONCURRENCY)
 
-        needs_second_pass = (
-            looks_suspicious(preferred_text)
-            or "[نامفهوم]" in preferred_text
-            or "نامفهوم" in preferred_text
-            or suspicious_short_result
-        )
-
-        if needs_second_pass:
-            log.info("Suspicious transcript; running second-pass verification.")
-            # تشخیص دوم مستقل برای مقایسه
-            try:
-                await status.edit_text("🔎 تشخیص دوباره صوت...")
-
-                await status.edit_text(
-                    "🔎 خروجی مشکوک است؛ بررسی دوم با پردازش موازی محدود..."
-                )
-                second_semaphore = asyncio.Semaphore(GROQ_MAX_CONCURRENCY)
-
-                async def verify_one(index, chunk_path):
-                    async with second_semaphore:
-                        result = await asyncio.to_thread(
-                            groq_transcribe_audio,
-                            chunk_path,
-                            "ترانه فارسی محاوره‌ای؛ کلمات را دقیق و به خط فارسی بنویس.",
-                            "whisper-large-v3-turbo"
-                        )
-                        return result.strip()
-
-                comparison_parts = await asyncio.gather(*(
-                    verify_one(index, chunk_path)
-                    for index, chunk_path in enumerate(chunks, start=1)
-                ))
-                comparison_text = merge_overlapping_text(
-                    [part for part in comparison_parts if part]
-                )
-
-                second_path = save_dir / "transcript_raw_second.txt"
-                second_path.write_text(comparison_text, encoding="utf-8")
-
-
-                # مقایسه دو تشخیص؛ پردازش اضافه فقط در صورت اختلاف قابل توجه
-                def normalize_for_comparison(text):
-                    return re.sub(r"[^\w]", "", text or "", flags=re.UNICODE)
-
-                first_normalized = normalize_for_comparison(preferred_text)
-                second_normalized = normalize_for_comparison(comparison_text)
-
-                similarity = 0.0
-                if first_normalized and second_normalized:
-                    similarity = difflib.SequenceMatcher(
-                        None,
-                        first_normalized,
-                        second_normalized,
-                        autojunk=False
-                    ).ratio()
-
-                # پردازش صوت تقویت‌شده/آهسته به‌صورت پیش‌فرض خاموش است؛
-                # این مرحله قبلاً برای هر قطعه چند درخواست اضافه ایجاد می‌کرد.
-                # در صورت نیاز می‌توان آن را در نسخه بعدی به‌صورت انتخابی فعال کرد.
-                if similarity < 0.82:
-                    log.info(
-                        "Audio enhancement passes skipped to keep processing fast; similarity=%.2f",
-                        similarity
+            async def verify_one(index, chunk_path):
+                async with second_semaphore:
+                    result = await asyncio.to_thread(
+                        groq_transcribe_audio,
+                        chunk_path,
+                        "ترانه فارسی محاوره‌ای؛ تمام واژه‌های شنیده‌شده را دقیق و به خط فارسی بنویس. کلمات را حدس نزن.",
+                        "whisper-large-v3-turbo"
                     )
+                    return result.strip()
 
-            except Exception:
-                log.exception("Groq second transcription failed")
-                comparison_text = ""
+            comparison_parts = await asyncio.gather(*(
+                verify_one(index, chunk_path)
+                for index, chunk_path in enumerate(chunks, start=1)
+            ))
+            comparison_text = merge_overlapping_text(
+                [part for part in comparison_parts if part]
+            )
+
+            second_path = save_dir / "transcript_raw_second.txt"
+            second_path.write_text(comparison_text, encoding="utf-8")
+
+            def normalize_for_comparison(value):
+                value = re.sub(r"[\\W_]+", " ", value or "", flags=re.UNICODE)
+                return " ".join(value.split())
+
+            first_words = normalize_for_comparison(preferred_text).split()
+            second_words = normalize_for_comparison(comparison_text).split()
+            similarity = 0.0
+            if first_words and second_words:
+                similarity = difflib.SequenceMatcher(
+                    None, first_words, second_words, autojunk=False
+                ).ratio()
+
+            log.info(
+                "Independent ASR agreement: %.3f; first_words=%s second_words=%s",
+                similarity, len(first_words), len(second_words)
+            )
+
+        except Exception:
+            log.exception("Independent second transcription failed")
+            comparison_text = ""
+            similarity = 0.0
 
         await status.edit_text(
             "✅ تشخیص اولیه تمام شد.\n"
@@ -742,6 +717,10 @@ async def transcribe_media(msg, context):
         # exists, so the model has evidence to compare instead of guessing.
         if comparison_text.strip():
             try:
+                if similarity < 0.55:
+                    raise RuntimeError(
+                        f"اختلاف زیاد بین دو تشخیص مستقل متن ترانه (agreement={similarity:.2f})"
+                    )
                 corrected = await asyncio.to_thread(
                     correct_persian_text,
                     preferred_text,
@@ -774,8 +753,11 @@ async def transcribe_media(msg, context):
         final_word_count = len(
             re.findall(r"[\u0600-\u06FF]+", final_text)
         )
-        if looks_suspicious(final_text) or (
-            duration >= 18 and final_word_count <= 4
+        if (
+            looks_suspicious(final_text)
+            or (duration >= 18 and final_word_count <= 4)
+            or not comparison_text.strip()
+            or similarity < 0.55
         ):
             raise RuntimeError(
                 "متن استخراج‌شده کیفیت کافی ندارد یا برای مدت فایل بیش از حد کوتاه است؛ "
