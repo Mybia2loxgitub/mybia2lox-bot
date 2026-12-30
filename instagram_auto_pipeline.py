@@ -263,7 +263,7 @@ def _whisper_small_fallback(audio_path: Path, reason: str) -> str:
 
 
 def _whisper_medium_transcribe(audio_path: Path) -> str:
-    """Fast Persian lyric ASR with two-model consensus; never trust one plausible transcript."""
+    """Persian lyric ASR; require agreement across three independent passes."""
     from media_transcription import groq_transcribe_audio
 
     if not audio_path.is_file():
@@ -307,8 +307,6 @@ def _whisper_medium_transcribe(audio_path: Path) -> str:
             ("turbo", raw_turbo),
             ("large_v3", raw_large),
         ]
-        score = agreement(raw_turbo, raw_large)
-
         # Always run an independent pass on vocal-enhanced audio. Two recognizers
         # can agree on the same wrong words in fast Persian singing.
         try:
