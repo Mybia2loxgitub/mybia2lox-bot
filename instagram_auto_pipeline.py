@@ -625,6 +625,76 @@ async def retry_queued_instagram_jobs(context) -> None:
                 "CASE WHEN next_retry_at > 0 THEN next_retry_at ELSE updated_at END ASC LIMIT 20"
             ).fetchall()
 
+        # Retry completed preparations with saved metadata after a prior WP failure.
+        # Claim atomically to prevent concurrent scheduler runs from double-publishing.
+        for pending_path in list(WORK_DIR.glob("*/pending_publish.json")):
+            try:
+                pending = json.loads(pending_path.read_text(encoding="utf-8"))
+                shortcode = str(pending.get("shortcode") or pending_path.parent.name)
+                source_url = str(pending.get("url") or "")
+                artist = str(pending.get("artist") or "").strip()
+                song = str(pending.get("song") or "").strip()
+                lyrics = str(pending.get("lyrics") or "").strip()
+                if not song or not _has_usable_persian_lyrics(lyrics):
+                    continue
+                with _db() as conn:
+                    row = conn.execute(
+                        "SELECT status, next_retry_at FROM jobs WHERE shortcode=?",
+                        (shortcode,),
+                    ).fetchone()
+                    if not row or row[0] != "awaiting_metadata" or int(row[1] or 0) > now:
+                        continue
+                    claim = conn.execute(
+                        "UPDATE jobs SET status='retrying', detail='Retrying saved metadata publish', updated_at=? "
+                        "WHERE shortcode=? AND status='awaiting_metadata' "
+                        "AND (next_retry_at=0 OR next_retry_at<=?)",
+                        (now, shortcode, now),
+                    )
+                    if claim.rowcount != 1:
+                        continue
+                try:
+                    from wordpress_api import publish_wordpress_post
+                    title = f"دانلود آهنگ {song} از {artist}" if artist else f"دانلود آهنگ {song}"
+                    post_url = await asyncio.to_thread(
+                        publish_wordpress_post,
+                        title, source_url, artist, lyrics,
+                        str(pending.get("preview_url") or ""),
+                        str(pending.get("cover_url") or ""),
+                        shortcode,
+                        cover_media_id=int(pending.get("cover_media_id") or 0),
+                        artist=artist, song_name=song,
+                    )
+                    if not post_url:
+                        raise RuntimeError("WordPress returned no post URL")
+                    with _db() as conn:
+                        conn.execute(
+                            "UPDATE jobs SET status='published', detail=?, updated_at=?, next_retry_at=0 "
+                            "WHERE shortcode=? AND status='retrying'",
+                            (str(post_url)[:1500], int(time.time()), shortcode),
+                        )
+                    pending_path.unlink(missing_ok=True)
+                    await context.bot.send_message(
+                        chat_id=int(pending.get("chat_id") or admin_id),
+                        text=f"✅ انتشارِ ذخیره‌شده با موفقیت انجام شد.\n🎵 {song}\n🌐 {post_url}",
+                    )
+                except Exception as exc:
+                    failed_at = int(time.time())
+                    with _db() as conn:
+                        row = conn.execute(
+                            "SELECT attempts FROM jobs WHERE shortcode=?", (shortcode,)
+                        ).fetchone()
+                        attempts_now = int(row[0] or 1) if row else 1
+                        delay = min(300 * (2 ** min(max(attempts_now - 1, 0), 5)), 21600)
+                        conn.execute(
+                            "UPDATE jobs SET status='awaiting_metadata', detail=?, updated_at=?, next_retry_at=? "
+                            "WHERE shortcode=? AND status='retrying'",
+                            (("Saved metadata publish retry failed: " + str(exc))[:1500],
+                             failed_at, failed_at + delay, shortcode),
+                        )
+                    LOG.exception("Saved metadata publish retry failed for %s", shortcode)
+            except Exception:
+                LOG.exception("Could not process saved metadata pending file: %s", pending_path)
+
         processed = 0
         for shortcode, url, attempts, updated_at, next_retry_at in rows:
             # Instagram 429 cooldown must not pause independent Telegram uploads.
