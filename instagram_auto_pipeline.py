@@ -119,7 +119,11 @@ def _groq_fast_transcribe(audio_path: Path) -> str:
     """Transcribe short overlapping segments; preserve order and partial results."""
     from media_transcription import groq_transcribe_audio, merge_overlapping_text
 
-    prompt = "ترانه فارسی محاوره‌ای؛ کلمات را دقیقاً همان‌طور که شنیده می‌شوند بنویس."
+    prompt = (
+        "این صدای خوانندگی فارسی با سرعت زیاد و شبیه رپ/دکلمه است. "
+        "کلمات را با دقت و به ترتیب، دقیقاً همان‌طور که شنیده می‌شوند بنویس؛ "
+        "مکث‌ها و تکرارها را حفظ کن، خلاصه نکن و اگر بخشی نامفهوم است حدس نزن."
+    )
     try:
         duration_text = _run(
             "ffprobe", "-v", "error", "-show_entries", "format=duration",
@@ -129,21 +133,19 @@ def _groq_fast_transcribe(audio_path: Path) -> str:
     except Exception:
         duration = 0.0
 
-    if duration <= 30:
-        return groq_transcribe_audio(
-            audio_path, prompt=prompt, model_override="whisper-large-v3-turbo"
-        ).strip()
-
-    chunk_dir = audio_path.parent / "groq_turbo_chunks"
+    # Short 12-second windows with 2-second overlap improve word capture in
+    # rapid Persian vocals. A separate cache directory avoids reusing old
+    # 28-second chunks from earlier versions.
+    chunk_dir = audio_path.parent / "groq_turbo_fast_chunks"
     chunk_dir.mkdir(parents=True, exist_ok=True)
     chunk_paths = []
-    # 28-second windows with 3-second overlap help ASR focus on vocal phrases.
-    for index, start in enumerate(range(0, max(1, int(duration)), 25), start=1):
+    total_seconds = max(1, int(duration + 0.999))
+    for index, start in enumerate(range(0, total_seconds, 10), start=1):
         output = chunk_dir / f"part_{index:03d}.wav"
         if not output.is_file() or output.stat().st_size < 1000:
             _run(
                 "ffmpeg", "-y", "-ss", str(start), "-i", str(audio_path),
-                "-t", "28", "-vn", "-ac", "1", "-ar", "16000",
+                "-t", "12", "-vn", "-ac", "1", "-ar", "16000",
                 "-c:a", "pcm_s16le", str(output), timeout=120
             )
         if output.is_file() and output.stat().st_size > 1000:
@@ -685,7 +687,7 @@ async def retry_queued_instagram_jobs(context) -> None:
             conn.execute(
                 "UPDATE jobs SET status='queued', detail='Recovered interrupted processing', updated_at=? "
                 "WHERE status='processing' AND updated_at < ?",
-                (now, now - 7200),
+                (now, now - 1200),
             )
             rows = conn.execute(
                 "SELECT shortcode, url, attempts, updated_at, next_retry_at FROM jobs "
@@ -877,7 +879,7 @@ async def handle_instagram_auto_link(update, context) -> None:
         ).fetchone()
         if (
             old and old[0] == "processing"
-            and int(old[1] or 0) < int(time.time()) - 7200
+            and int(old[1] or 0) < int(time.time()) - 1200
             and not (WORK_DIR / shortcode / "pending_publish.json").is_file()
         ):
             recovered = conn.execute(
