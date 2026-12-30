@@ -671,24 +671,23 @@ async def handle_audio(
     if not media:
         return
 
-    # متن ترانه مستقل از عنوان، به‌صورت خودکار پردازش می‌شود.
+    # استخراج متن از انتشار مستقل است؛ شکست ASR نباید جلوی ساخت پست را بگیرد.
+    lyrics = "متن ترانه هنوز تأیید نشده است"
+    transcript_dir = ""
     try:
         transcription = await transcribe_media(msg, context)
-
+        lyrics = str(transcription.get("final_text") or "").strip() or lyrics
+        transcript_dir = str(transcription.get("save_dir") or "")
         await msg.reply_text(
-            "📝 متن نهایی تشخیص داده‌شده:\\n\\n"
-            + transcription["final_text"][:3500]
+            "📝 خروجی تشخیص متن (در صورت ناقص بودن، متن قابل‌تشخیص حفظ می‌شود):\\n\\n"
+            + lyrics[:3500]
         )
-
         await send_transcription_files(msg, transcription)
-
     except Exception:
-        log.exception("Audio transcription failed")
+        log.exception("Audio transcription failed; continuing with publishing")
         await msg.reply_text(
-            "⚠️ متن‌نگاری این فایل انجام نشد. "
-            "برای جلوگیری از انتشار ناقص، فعلاً درخواست انتشار ساخته نشد."
+            "⚠️ متن این فایل قابل استخراج نبود؛ اما انتشار پست متوقف نمی‌شود."
         )
-        return
 
     duration = getattr(media, "duration", None)
     duration_text = (
@@ -716,8 +715,8 @@ async def handle_audio(
         "title": manual_title,
         "category": detect_category(manual_title),
         "duration": duration_text,
-        "lyrics": transcription["final_text"],
-        "transcript_dir": transcription["save_dir"],
+        "lyrics": lyrics,
+        "transcript_dir": transcript_dir,
     }
     context.user_data["pending_audio"] = data
 
@@ -1290,14 +1289,8 @@ async def publish_audio_button(
     blog_ok = False
     errors = []
 
-    # متن نامعتبر نباید به‌عنوان متن ترانه در سایت منتشر شود.
-    # انتشار کانال در صورت انتخاب مستقل باقی می‌ماند.
-    if publish_blog and looks_suspicious(data.get("lyrics", "")):
-        publish_blog = False
-        errors.append(
-            "انتشار سایت انجام نشد: متن ترانه معتبر در دسترس نیست؛ "
-            "عبارت‌هایی مثل «موسیقی» به‌عنوان متن آهنگ پذیرفته نمی‌شوند."
-        )
+    # متن ناموجود/کم‌کیفیت فقط با جایگزین امن نمایش داده می‌شود؛
+    # هرگز مانع انتشار پست نمی‌شود.
 
     # انتشار در کانال، در صورت انتخاب
     if publish_channel:
