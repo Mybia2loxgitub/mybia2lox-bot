@@ -655,7 +655,7 @@ async def transcribe_media(msg, context):
         # Short transcripts from a music clip are often hallucinated fragments.
         # Verify them independently before allowing them into a publishable post.
         transcript_word_count = len(
-            re.findall(r"[\\u0600-\\u06FF]+", preferred_text)
+            re.findall(r"[\u0600-\u06FF]+", preferred_text)
         )
         suspicious_short_result = duration >= 18 and transcript_word_count <= 4
 
@@ -772,7 +772,7 @@ async def transcribe_media(msg, context):
         )
 
         final_word_count = len(
-            re.findall(r"[\\u0600-\\u06FF]+", final_text)
+            re.findall(r"[\u0600-\u06FF]+", final_text)
         )
         if looks_suspicious(final_text) or (
             duration >= 18 and final_word_count <= 4
