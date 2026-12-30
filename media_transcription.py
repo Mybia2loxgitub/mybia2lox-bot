@@ -652,10 +652,18 @@ async def transcribe_media(msg, context):
         comparison_text = ""
 
         # تشخیص دوم فقط برای متن‌های مشکوک اجرا می‌شود.
+        # Short transcripts from a music clip are often hallucinated fragments.
+        # Verify them independently before allowing them into a publishable post.
+        transcript_word_count = len(
+            re.findall(r"[\\u0600-\\u06FF]+", preferred_text)
+        )
+        suspicious_short_result = duration >= 18 and transcript_word_count <= 4
+
         needs_second_pass = (
             looks_suspicious(preferred_text)
             or "[نامفهوم]" in preferred_text
             or "نامفهوم" in preferred_text
+            or suspicious_short_result
         )
 
         if needs_second_pass:
@@ -763,10 +771,16 @@ async def transcribe_media(msg, context):
             )
         )
 
-        if looks_suspicious(final_text):
+        final_word_count = len(
+            re.findall(r"[\\u0600-\\u06FF]+", final_text)
+        )
+        if looks_suspicious(final_text) or (
+            duration >= 18 and final_word_count <= 4
+        ):
             raise RuntimeError(
-                "متن استخراج‌شده معتبر نیست یا فقط شامل برچسبی مثل «موسیقی» است؛ "
-                "برای جلوگیری از انتشار پست بدون متن، انتشار متوقف شد."
+                "متن استخراج‌شده کیفیت کافی ندارد یا برای مدت فایل بیش از حد کوتاه است؛ "
+                "برای جلوگیری از انتشار متن نامفهوم، انتشار متوقف شد. "
+                "فایل اصلی حفظ شده و می‌توان دوباره متن‌نگاری را اجرا کرد."
             )
 
         return {
