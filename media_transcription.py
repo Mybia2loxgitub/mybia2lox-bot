@@ -753,17 +753,21 @@ async def transcribe_media(msg, context):
         final_word_count = len(
             re.findall(r"[\u0600-\u06FF]+", final_text)
         )
-        if (
+        quality_warning = (
             looks_suspicious(final_text)
             or (duration >= 18 and final_word_count <= 4)
             or not comparison_text.strip()
             or similarity < 0.55
-        ):
-            raise RuntimeError(
-                "متن استخراج‌شده کیفیت کافی ندارد یا برای مدت فایل بیش از حد کوتاه است؛ "
-                "برای جلوگیری از انتشار متن نامفهوم، انتشار متوقف شد. "
-                "فایل اصلی حفظ شده و می‌توان دوباره متن‌نگاری را اجرا کرد."
+        )
+        if quality_warning:
+            log.warning(
+                "Transcript quality is low; preserving any usable partial text "
+                "without blocking publishing (words=%s, agreement=%.3f)",
+                final_word_count,
+                similarity,
             )
+        if looks_suspicious(final_text):
+            final_text = "متن ترانه هنوز تأیید نشده است"
 
         return {
             "job_id": job_id,
