@@ -279,20 +279,11 @@ def _whisper_medium_transcribe(audio_path: Path) -> str:
         if not os.getenv("GROQ_API_KEY", "").strip():
             raise RuntimeError("کلید Groq تنظیم نشده است.")
 
-        # The fast Turbo result is useful, but a plausible-looking Persian sentence
-        # is not proof that the sung words were recognized correctly.
-        raw_turbo = _groq_fast_transcribe(audio_path)
-        raw_large = groq_transcribe_audio(
-            audio_path,
-            prompt=(
-                "این صدای خوانندگی فارسی و محاوره‌ای است. تمام واژه‌های واقعاً شنیده‌شده "
-                "را دقیق و به ترتیب بنویس؛ کلمات نامفهوم را حدس نزن."
-            ),
-            model_override="whisper-large-v3",
-        )
-
+        # Run the fast chunked Turbo pass and the independent full-file pass
+        # concurrently. The previous serial sequence made every upload wait for
+        # two long ASR passes before it could even begin verification.
         def words(value: str) -> list[str]:
-            value = re.sub(r"[^\u0600-\u06FF0-9]+", " ", str(value or ""))
+            value = re.sub(r"[^\\u0600-\\u06FF0-9]+", " ", str(value or ""))
             return [x for x in value.split() if x]
 
         def agreement(left: str, right: str) -> float:
@@ -303,26 +294,66 @@ def _whisper_medium_transcribe(audio_path: Path) -> str:
                 None, a, b, autojunk=False
             ).ratio()
 
+        def full_large_pass() -> str:
+            return groq_transcribe_audio(
+                audio_path,
+                prompt=(
+                    "این صدای خوانندگی فارسی و محاوره‌ای است. تمام واژه‌های واقعاً شنیده‌شده "
+                    "را دقیق و به ترتیب بنویس؛ کلمات نامفهوم را حدس نزن."
+                ),
+                model_override="whisper-large-v3",
+            )
+
+        started_at = time.monotonic()
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            turbo_future = pool.submit(_groq_fast_transcribe, audio_path)
+            large_future = pool.submit(full_large_pass)
+            try:
+                raw_turbo = turbo_future.result()
+            except Exception as exc:
+                errors.append("turbo: " + str(exc)[:500])
+                LOG.warning("Fast Turbo ASR pass failed: %s", exc)
+            try:
+                raw_large = large_future.result()
+            except Exception as exc:
+                errors.append("large_v3: " + str(exc)[:500])
+                LOG.warning("Full Large V3 ASR pass failed: %s", exc)
+
         candidates = [
             ("turbo", raw_turbo),
             ("large_v3", raw_large),
         ]
-        # Always run an independent pass on vocal-enhanced audio. Two recognizers
-        # can agree on the same wrong words in fast Persian singing.
-        try:
-            enhanced = _enhance_audio_for_asr(audio_path)
-            raw_enhanced = groq_transcribe_audio(
-                enhanced,
-                prompt=(
-                    "صدای خوانندگی فارسی و سریع است؛ واژه‌های واقعاً شنیده‌شده را "
-                    "دقیق و به ترتیب بنویس. کلمات را حدس نزن و چیزی اضافه نکن."
-                ),
-                model_override="whisper-large-v3",
+        initial_turbo = _clean_asr_lyrics(raw_turbo)
+        initial_large = _clean_asr_lyrics(raw_large)
+        initial_agreement = agreement(initial_turbo, initial_large)
+
+        # The expensive enhanced-audio pass is now conditional. Run it only
+        # when both primary outputs are unusable or materially disagree.
+        need_enhanced = (
+            not _has_usable_persian_lyrics(initial_turbo)
+            or not _has_usable_persian_lyrics(initial_large)
+            or initial_agreement < 0.58
+        )
+        if need_enhanced:
+            try:
+                enhanced = _enhance_audio_for_asr(audio_path)
+                raw_enhanced = groq_transcribe_audio(
+                    enhanced,
+                    prompt=(
+                        "صدای خوانندگی فارسی و سریع است؛ واژه‌های واقعاً شنیده‌شده را "
+                        "دقیق و به ترتیب بنویس. کلمات را حدس نزن و چیزی اضافه نکن."
+                    ),
+                    model_override="whisper-large-v3",
+                )
+                candidates.append(("enhanced_large_v3", raw_enhanced))
+            except Exception as exc:
+                errors.append("enhanced: " + str(exc)[:500])
+                LOG.warning("Conditional enhanced Persian ASR pass failed: %s", exc)
+        else:
+            LOG.info(
+                "Skipping enhanced ASR pass: primary agreement %.3f; elapsed %.1fs",
+                initial_agreement, time.monotonic() - started_at
             )
-            candidates.append(("enhanced_large_v3", raw_enhanced))
-        except Exception as exc:
-            errors.append("enhanced: " + str(exc)[:500])
-            LOG.warning("Enhanced Persian ASR retry failed: %s", exc)
 
         usable = [
             (name, _clean_asr_lyrics(text))
