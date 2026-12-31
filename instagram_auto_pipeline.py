@@ -893,7 +893,22 @@ async def handle_instagram_auto_link(update, context) -> None:
     is_telegram_video = media is not None
 
     if is_telegram_video:
+        file_size = int(getattr(media, "file_size", 0) or 0)
         unique_id = str(getattr(media, "file_unique_id", "") or "").strip()
+        if file_size > 20 * 1024 * 1024:
+            if unique_id:
+                rejected_code = "tg_" + hashlib.sha256(unique_id.encode("utf-8")).hexdigest()[:20]
+                rejected_url = "telegram://" + unique_id
+                _status(
+                    rejected_code, rejected_url, "rejected",
+                    "فایل بزرگ‌تر از سقف دانلود Telegram Bot API (۲۰ مگابایت) است؛ بدون تلاش مجدد."
+                )
+            await msg.reply_text(
+                "⛔ حجم این ویدئو بیشتر از ۲۰ مگابایت است و ربات نمی‌تواند آن را از تلگرام دانلود کند.\n"
+                "برای جلوگیری از پردازش تکراری، این فایل دوباره وارد صف نمی‌شود.\n"
+                "لطفاً نسخه‌ای با حجم حداکثر ۲۰ مگابایت ارسال کن."
+            )
+            return
         if not unique_id:
             await msg.reply_text("شناسه فایل ویدئویی تلگرام دریافت نشد؛ لطفاً فایل را دوباره بفرست.")
             return
@@ -1146,8 +1161,23 @@ async def handle_instagram_auto_link(update, context) -> None:
         retry_after = exc.retry_after if isinstance(exc, InstagramRateLimitError) else 0
         if retry_after:
             _set_global_cooldown(int(time.time()) + retry_after)
-        _status(shortcode, url, "queued", str(exc), retry_after_seconds=retry_after)
-        if isinstance(exc, InstagramRateLimitError):
+        detail = str(exc)
+        permanent_telegram_error = (
+            str(url).startswith("telegram://")
+            and (
+                "بیشتر از سقف دانلود ربات تلگرام" in detail
+                or "فایل ویدئوی تلگرام برای تلاش مجدد پیدا نشد" in detail
+                or "حجم ویدئو بیشتر از ۲۰ مگابایت" in detail
+            )
+        )
+        terminal_status = "rejected" if permanent_telegram_error else "queued"
+        _status(shortcode, url, terminal_status, detail, retry_after_seconds=retry_after)
+        if permanent_telegram_error:
+            user_notice = (
+                "⛔ این فایل قابل دانلود نیست و به‌عنوان خطای دائمی ثبت شد؛ "
+                "هیچ تلاش مجدد خودکاری انجام نمی‌شود.\n\n" + detail[:500]
+            )
+        elif isinstance(exc, InstagramRateLimitError):
             wait_minutes = max(1, retry_after // 60)
             user_notice = (
                 "⚠️ اینستاگرام محدودیت موقت ۴۲۹ اعمال کرده است.\n"
