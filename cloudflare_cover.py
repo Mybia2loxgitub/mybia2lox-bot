@@ -14,27 +14,43 @@ UPLOAD_DIR = BASE_DIR / "uploads"
 load_dotenv(BASE_DIR / ".env")
 
 
+def _normalize_mood_text(value):
+    value = str(value or "").lower().replace("\u200c", " ").replace("\u200f", " ")
+    value = re.sub(r"[\\s\\u0640]+", " ", value)
+    return value.strip()
+
+
 def choose_emotional_word(text):
-    text = (text or "").lower()
-
-    groups = [
-        (["تنهایی", "تنها", "بی کسی", "lonely", "alone"], "Loneliness"),
-        (["خاطره", "یاد", "گذشته", "memory", "memories"], "Memories"),
-        (["خداحافظ", "رفتی", "رفت", "goodbye", "farewell"], "Goodbye"),
-        (["سکوت", "خاموش", "silence", "silent"], "Silence"),
-        (["گریه", "اشک", "باران", "cry", "tears"], "Tears"),
-        (["دلتنگ", "دلتنگی", "miss you", "missing"], "Longing"),
-        (["شب", "تاریکی", "dark", "night"], "Midnight"),
-        (["شکست", "شکسته", "قلب", "broken", "heart"], "Heartbreak"),
-        (["عشق", "عاشق", "love"], "Eternity"),
-    ]
-
-    for keywords, word in groups:
-        if any(key in text for key in keywords):
-            return word
-
-    return "Melancholy"
-
+    """Classify the song mood from title and lyric meaning, not one first match."""
+    text = _normalize_mood_text(text)
+    groups = {
+        "Joy": ["شادی", "شاد", "خوشحالی", "خنده", "لبخند", "حال خوب", "خوشم", "happy", "happiness", "smile", "joy"],
+        "Celebration": ["جشن", "تولد", "مهمونی", "مهمانی", "پارتی", "امشب", "دورهمی", "celebrate", "party", "birthday"],
+        "Dance": ["رقص", "برقص", "بزن", "دست بزن", "ریتم", "ضرب", "dance", "dancing", "rhythm", "beat"],
+        "Hope": ["امید", "فردا", "آینده", "شروع دوباره", "بلند شو", "روشنایی", "طلوع", "hope", "tomorrow", "sunrise", "new beginning"],
+        "Freedom": ["آزادی", "رها", "پرواز", "بال", "آزاد", "جاده", "سفر", "freedom", "free", "fly", "journey", "road"],
+        "Passion": ["آغوش", "بوسه", "نبض", "آتیش", "آتش", "تب عشق", "دیوونه", "بی قرار", "passion", "desire", "kiss", "fire"],
+        "Eternity": ["عشق", "عاشق", "دوستت دارم", "عاشقتم", "جانم", "نفسم", "love", "in love", "forever", "beloved"],
+        "Heartbreak": ["شکست", "شکسته", "قلبم", "دل شکسته", "بی وفا", "خیانت", "دروغ", "broken heart", "heartbreak", "betrayal", "cheated"],
+        "Goodbye": ["خداحافظ", "خداحافظی", "ترکم کردی", "رفتی", "رفتن", "دیگه نیستی", "پایان", "goodbye", "farewell", "leave me", "gone"],
+        "Longing": ["دلتنگ", "دلتنگی", "جای خالیت", "کجایی", "برگرد", "انتظار", "بی تو", "miss you", "missing", "come back", "waiting"],
+        "Memories": ["خاطره", "خاطرات", "یاد تو", "گذشته", "روزای قدیم", "دیروز", "یادت", "memory", "memories", "nostalgia", "yesterday"],
+        "Loneliness": ["تنهایی", "تنها", "بی کسی", "بی کس", "غربت", "هیچکس", "lonely", "alone", "solitude"],
+        "Tears": ["گریه", "اشک", "بارون", "باران", "چشم خیس", "غمگین", "اندوه", "cry", "tears", "rain", "sad"],
+        "Midnight": ["شب", "نیمه شب", "ماه", "ستاره", "تاریکی", "سحر", "moon", "midnight", "night", "stars"],
+        "Calm": ["آرامش", "آروم", "سکوت", "دریا", "موج", "نسیم", "آسمون", "آسمان", "peace", "calm", "quiet", "ocean", "sea"],
+    }
+    scores = {}
+    for mood, keywords in groups.items():
+        score = 0
+        for keyword in keywords:
+            key = _normalize_mood_text(keyword)
+            if key and key in text:
+                # Multi-word phrases carry more meaning than common single words.
+                score += 3 if " " in key else 1
+        scores[mood] = score
+    best = max(scores, key=scores.get)
+    return best if scores[best] else "Melancholy"
 
 def generate_song_cover(title, lyrics="", category="موسیقی"):
     account_id = os.getenv("CLOUDFLARE_ACCOUNT_ID", "").strip()
@@ -43,30 +59,41 @@ def generate_song_cover(title, lyrics="", category="موسیقی"):
     if not account_id or not api_token:
         raise RuntimeError("تنظیمات Cloudflare در فایل env کامل نیست.")
 
+    clean_lyrics = " ".join(str(lyrics or "").replace("\n", " ").split())
     song_context = " ".join(
         " ".join(str(value or "").replace("\n", " ").split())
-        for value in (title, lyrics[:1200], category)
+        for value in (title, clean_lyrics, category)
     )
     emotional_word = choose_emotional_word(song_context)
 
-    # Every cover must show exactly two clearly visible adults. Their styling,
-    # expressions, pose and environment follow the song's emotional direction.
+    # The scene, palette, location and body language change with the song's
+    # actual lyrical mood. Exactly two adults remain the visual brand signature.
     mood_scenes = {
-        "Loneliness": "two adults sharing a quiet but emotionally distant moment in a spacious landscape, subtle separation and soft mist",
-        "Memories": "two adults seen together on a nostalgic warm-lit street, gentle expressions and a timeless film atmosphere",
-        "Goodbye": "two adults at a respectful distance on a road at twilight, a tender farewell mood without melodrama",
-        "Silence": "two adults sitting peacefully beside still water under soft moonlight, quiet expressions and gentle fog",
-        "Tears": "two adults near a rain-streaked window overlooking glowing city lights, intimate and reflective mood",
-        "Longing": "two adults looking toward a faraway horizon at blue hour, tender expressions and delicate warm light",
-        "Midnight": "two adults together on a beautiful moonlit rooftop with a luminous city skyline, deep blue atmosphere",
-        "Heartbreak": "two adults in a cinematic sunset scene, emotionally expressive yet elegant and respectful framing",
-        "Eternity": "two adults sharing a tender romantic moment beneath a glowing golden-hour sky, natural and understated",
-        "Melancholy": "two adults in a beautiful atmospheric landscape, subtle emotion, soft light and cinematic depth",
+        "Joy": "two adults laughing naturally together in a sunlit coastal town, vivid flowers, bright turquoise sea, warm golden sunlight and spontaneous joyful movement",
+        "Celebration": "two adults enjoying an elegant outdoor celebration at dusk, tasteful festive lights, beautiful colorful decorations and an energetic cinematic atmosphere",
+        "Dance": "two adults caught in a graceful joyful dance on a rooftop at sunset, flowing fully clothed outfits, dynamic movement, glowing city lights and rich vibrant colors",
+        "Hope": "two adults walking toward a luminous sunrise over a green hillside, hopeful expressions, fresh morning mist, soft gold and sky-blue palette",
+        "Freedom": "two adults standing beside a scenic open road near dramatic mountains and a vast sky, wind moving their clothes gently, adventurous expansive composition",
+        "Passion": "two adults sharing an intense but tasteful romantic gaze in a warm lantern-lit courtyard, expressive faces, elegant posture and rich amber cinematic light",
+        "Eternity": "two adults sharing a tender understated romantic moment beside the sea at golden hour, soft breeze, glowing horizon and delicate warm colors",
+        "Heartbreak": "two adults separated by a little distance on a quiet rain-washed city street at blue hour, restrained heartbreak in their expressions, reflections and cinematic contrast",
+        "Goodbye": "two adults saying a gentle farewell at a beautiful train-station platform at twilight, emotional but dignified expressions, cinematic depth and soft amber lights",
+        "Longing": "two adults gazing toward a distant horizon from a seaside overlook, wistful expressions, flowing clouds and muted blue with warm highlights",
+        "Memories": "two adults in a nostalgic old-town street with vintage architecture and warm window lights, gentle expressions, subtle film grain and honey-gold tones",
+        "Loneliness": "two adults in the same wide landscape with a visible emotional distance between them, quiet open space, delicate fog and restrained cool colors",
+        "Tears": "two adults beside a rain-streaked window overlooking a glowing city at night, reflective expressions, beautiful rain reflections and soft cinematic lighting",
+        "Midnight": "two adults on a rooftop beneath a luminous moon and starry sky, elegant city skyline, deep indigo atmosphere balanced by warm window lights",
+        "Calm": "two adults sitting peacefully beside a clear lake with gentle ripples and a light breeze, serene expressions, fresh natural greens and soft morning light",
+        "Melancholy": "two adults in a distinctive cinematic landscape chosen to echo the lyric imagery, thoughtful expressions, layered scenery and balanced soft colors",
     }
     scene = mood_scenes.get(emotional_word, mood_scenes["Melancholy"])
+    lyric_context = clean_lyrics[:1800]
     prompt = (
-        "Create a beautiful premium square music-cover photograph inspired by this song: "
-        + str(title or "Persian music") + ". Emotional theme: " + emotional_word + ". "
+        "Create a unique premium square music-cover photograph that visually interprets "
+        "the meaning, story, imagery and emotional progression of this Persian song. "
+        "Song title: " + str(title or "Persian music") + ". "
+        "Lyric context (use for meaning and imagery, never render these words): "
+        + lyric_context + ". Emotional classification: " + emotional_word + ". "
         "Scene direction: " + scene + ". "
         "Show EXACTLY TWO clearly visible adult people as the main subjects; both people "
         "must be recognizable in the composition, naturally posed, with expressions and "
