@@ -87,8 +87,28 @@ def generate_song_cover(title, lyrics="", category="موسیقی"):
         "Calm": "two adults sitting peacefully beside a clear lake with gentle ripples and a light breeze, serene expressions, fresh natural greens and soft morning light",
         "Melancholy": "two adults in a distinctive cinematic landscape chosen to echo the lyric imagery, thoughtful expressions, layered scenery and balanced soft colors",
     }
-    scene = mood_scenes.get(emotional_word, mood_scenes["Melancholy"])
+    # Romantic covers must never reveal recognizable facial features.
+    romantic_moods = {"Passion", "Eternity"}
+    hide_faces = emotional_word in romantic_moods
+    if hide_faces:
+        romantic_scenes = {
+            "Passion": "two adults shown only from behind and in elegant silhouette, standing close beneath warm lanterns in a beautiful courtyard; intimate body language, flowing fully clothed outfits, no visible facial details",
+            "Eternity": "two adults seen from behind holding hands at the edge of the sea at golden hour, tender understated romantic mood, glowing horizon, faces completely turned away and not visible",
+        }
+        scene = romantic_scenes[emotional_word]
+    else:
+        scene = mood_scenes.get(emotional_word, mood_scenes["Melancholy"])
     lyric_context = clean_lyrics[:1800]
+    face_direction = (
+        "IMPORTANT: show exactly two adult people, but absolutely no visible or recognizable faces. "
+        "Use rear view, distant silhouettes, faces turned fully away, shadowed profiles with no "
+        "discernible features, or artistic framing that hides both faces. Do not show eyes, nose, "
+        "mouth, or identifiable facial details. The people and their romantic connection should "
+        "still be clear through posture, hands, clothing and composition. "
+        if hide_faces else
+        "Show exactly two clearly visible adult people with natural expressions and wardrobe "
+        "that fit the song's mood. "
+    )
     prompt = (
         "Create a unique premium square music-cover photograph that visually interprets "
         "the meaning, story, imagery and emotional progression of this Persian song. "
@@ -96,11 +116,10 @@ def generate_song_cover(title, lyrics="", category="موسیقی"):
         "Lyric context (use for meaning and imagery, never render these words): "
         + lyric_context + ". Emotional classification: " + emotional_word + ". "
         "Scene direction: " + scene + ". "
-        "Show EXACTLY TWO clearly visible adult people as the main subjects; both people "
-        "must be recognizable in the composition, naturally posed, with expressions and "
-        "wardrobe that fit the song's mood. Their relationship may be romantic, friendly, "
-        "or emotionally distant according to the song; do not force romance when it does "
-        "not fit. Both must be fully clothed in tasteful, culturally respectful, non-explicit "
+        + face_direction +
+        "Their relationship may be romantic, friendly, or emotionally distant according to "
+        "the song; do not force romance when it does not fit. Both must be fully clothed in "
+        "tasteful, culturally respectful, non-explicit "
         "attire. No nudity, sexualization, suggestive posing, violence or disturbing imagery. "
         "Use the supplied lyric meaning only as emotional context; do not depict written lyrics. "
         "Square 1:1 composition, high-end cinematic photography, realistic details, "
