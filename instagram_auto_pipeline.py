@@ -1035,8 +1035,32 @@ async def handle_instagram_auto_link(update, context) -> None:
                         "حجم ویدئو بیشتر از سقف دانلود ربات تلگرام (۲۰ مگابایت) است. "
                         "ویدئو را با حجم کمتر یا به‌صورت فشرده‌شده بفرست."
                     )
-                telegram_file = await context.bot.get_file(media.file_id)
-                await telegram_file.download_to_drive(custom_path=str(video_path))
+                # Telegram file retrieval can time out even when the upload is valid.
+                # Retry the original file_id while it is still available in this update;
+                # never enqueue a retry that only has telegram://unique_id and no local file.
+                last_download_error = None
+                for download_attempt in range(3):
+                    try:
+                        telegram_file = await context.bot.get_file(media.file_id)
+                        await telegram_file.download_to_drive(custom_path=str(video_path))
+                        last_download_error = None
+                        break
+                    except Exception as download_exc:
+                        last_download_error = download_exc
+                        try:
+                            video_path.unlink(missing_ok=True)
+                        except Exception:
+                            pass
+                        LOG.warning(
+                            "Telegram media download attempt %s/3 failed for %s: %s",
+                            download_attempt + 1, shortcode, download_exc,
+                        )
+                        if download_attempt < 2:
+                            await asyncio.sleep(2 * (download_attempt + 1))
+                if last_download_error is not None:
+                    raise RuntimeError(
+                        "دریافت فایل تلگرام پس از ۳ تلاش ناموفق بود؛ لطفاً همان ویدئو را دوباره ارسال کن."
+                    ) from last_download_error
             if not video_path.is_file() or video_path.stat().st_size < 1000:
                 raise RuntimeError("دریافت فایل ویدئویی تلگرام کامل نشد.")
             metadata = {"track": "", "artist": "", "title": filename, "source": "telegram_upload"}
@@ -1199,6 +1223,7 @@ async def handle_instagram_auto_link(update, context) -> None:
                 "بیشتر از سقف دانلود ربات تلگرام" in detail
                 or "فایل ویدئوی تلگرام برای تلاش مجدد پیدا نشد" in detail
                 or "حجم ویدئو بیشتر از ۲۰ مگابایت" in detail
+                or "دریافت فایل تلگرام پس از ۳ تلاش ناموفق بود" in detail
             )
         )
         terminal_status = "rejected" if permanent_telegram_error else "queued"
