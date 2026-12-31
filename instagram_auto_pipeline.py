@@ -283,7 +283,7 @@ def _whisper_medium_transcribe(audio_path: Path) -> str:
         # concurrently. The previous serial sequence made every upload wait for
         # two long ASR passes before it could even begin verification.
         def words(value: str) -> list[str]:
-            value = re.sub(r"[^\\u0600-\\u06FF0-9]+", " ", str(value or ""))
+            value = re.sub(r"[^\u0600-\u06FF0-9]+", " ", str(value or ""))
             return [x for x in value.split() if x]
 
         def agreement(left: str, right: str) -> float:
