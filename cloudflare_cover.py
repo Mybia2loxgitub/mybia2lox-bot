@@ -1,6 +1,7 @@
 import os
 import uuid
 import base64
+import re
 from pathlib import Path
 
 import requests
@@ -16,7 +17,7 @@ load_dotenv(BASE_DIR / ".env")
 
 def _normalize_mood_text(value):
     value = str(value or "").lower().replace("\u200c", " ").replace("\u200f", " ")
-    value = re.sub(r"[\\s\\u0640]+", " ", value)
+    value = re.sub(r"[\s\u0640]+", " ", value)
     return value.strip()
 
 
