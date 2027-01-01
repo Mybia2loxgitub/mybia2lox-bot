@@ -1362,8 +1362,11 @@ async def handle_instagram_metadata_reply(update, context) -> None:
         job_cover = pending_path.parent / "cover.jpg"
         if job_cover.is_file() and job_cover.stat().st_size > 1000:
             try:
-                from cover_renderer import add_song_metadata_to_cover
-                await asyncio.to_thread(add_song_metadata_to_cover, str(job_cover), song, artist, str(job_cover))
+                if not pending.get("cover_metadata_rendered"):
+                    from cover_renderer import add_song_metadata_to_cover
+                    await asyncio.to_thread(add_song_metadata_to_cover, str(job_cover), song, artist, str(job_cover))
+                    pending["cover_metadata_rendered"] = True
+                    pending_path.write_text(json.dumps(pending, ensure_ascii=False), encoding="utf-8")
                 from wordpress_api import upload_cover_details_to_wordpress
                 refreshed_cover = await asyncio.to_thread(upload_cover_details_to_wordpress, str(job_cover))
                 if refreshed_cover and refreshed_cover.get("url"):
