@@ -1357,6 +1357,24 @@ async def handle_instagram_metadata_reply(update, context) -> None:
 
     title = f"دانلود آهنگ {song} از {artist}" if artist else f"دانلود آهنگ {song}"
     try:
+        # Finalize the prepared artwork only after the administrator confirms
+        # the exact song/artist names. Keep the existing preview and post flow.
+        job_cover = pending_path.parent / "cover.jpg"
+        if job_cover.is_file() and job_cover.stat().st_size > 1000:
+            try:
+                from cover_renderer import add_song_metadata_to_cover
+                await asyncio.to_thread(add_song_metadata_to_cover, str(job_cover), song, artist, str(job_cover))
+                from wordpress_api import upload_cover_details_to_wordpress
+                refreshed_cover = await asyncio.to_thread(upload_cover_details_to_wordpress, str(job_cover))
+                if refreshed_cover and refreshed_cover.get("url"):
+                    pending["cover_url"] = str(refreshed_cover.get("url") or "")
+                    pending["cover_media_id"] = int(refreshed_cover.get("id") or 0)
+                    (pending_path.parent / "cover_media.json").write_text(
+                        json.dumps(refreshed_cover, ensure_ascii=False), encoding="utf-8"
+                    )
+                    pending_path.write_text(json.dumps(pending, ensure_ascii=False), encoding="utf-8")
+            except Exception:
+                LOG.exception("Could not finalize Nastaliq cover for %s; retaining prepared cover", shortcode)
         from wordpress_api import publish_wordpress_post
         post_url = await asyncio.to_thread(
             publish_wordpress_post,
